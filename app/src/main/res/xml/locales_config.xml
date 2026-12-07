@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- b580: языки приложения для системного выбора языка (Android 13+, per-app
+     language). Значения из values/ (русский) — язык по умолчанию. -->
+<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+    <locale android:name="ru" />
+    <locale android:name="en" />
+    <locale android:name="uk" />
+    <locale android:name="pt" />
+    <locale android:name="ar" />
+    <locale android:name="fa" />
+</locale-config>

@@ -1,0 +1,266 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Главный экран лончера в стиле SAMP Unity, наш синий.
+    Места под картинки (логотип, арт персонажа) оставлены пустыми — вставим позже.
+-->
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/launcher_bg">
+
+    <!-- Арт персонажа на весь экран: картинка будет позже. -->
+    <ImageView
+        android:id="@+id/launcherArt"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:contentDescription="@null"
+        android:scaleType="centerCrop"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- Верх: место под логотип, сайт, сообщества. -->
+    <LinearLayout
+        android:id="@+id/topBlock"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="24dp"
+        android:layout_marginTop="40dp"
+        android:layout_marginEnd="24dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <!-- Место под логотип: картинку вставим позже. -->
+        <ImageView
+            android:id="@+id/launcherLogo"
+            android:layout_width="180dp"
+            android:layout_height="88dp"
+            android:contentDescription="@null"
+            android:scaleType="fitCenter" />
+
+        <TextView
+            android:id="@+id/siteText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="?android:attr/selectableItemBackground"
+            android:fontFamily="@font/montserrat_medium"
+            android:paddingStart="10dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="4dp"
+            android:text="@string/launcher_site"
+            android:textColor="#C7D2F0"
+            android:textSize="15sp" />
+
+        <!-- Невидимые подписи версии: оставлены для совместимости с MainActivity. -->
+        <TextView
+            android:id="@+id/title1"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/client_name"
+            android:textColor="#8090B8"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/title2"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/samp_ver"
+            android:textColor="#66739B"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="26dp"
+            android:fontFamily="@font/montserrat_bold"
+            android:letterSpacing="0.18"
+            android:text="@string/launcher_communities"
+            android:textColor="#A9B6DA"
+            android:textSize="11sp" />
+
+        <LinearLayout
+            android:id="@+id/communitiesPill"
+            android:layout_width="wrap_content"
+            android:layout_height="54dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/launcher_pill"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingStart="34dp"
+            android:paddingEnd="34dp">
+
+            <ImageView
+                android:id="@+id/telegramButton"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:background="?android:attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/launcher_telegram"
+                android:src="@drawable/ic_telegram" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Карточка сервера. -->
+    <LinearLayout
+        android:id="@+id/serverCard"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="10dp"
+        android:background="@drawable/launcher_card"
+        android:orientation="vertical"
+        android:padding="18dp"
+        app:layout_constraintBottom_toTopOf="@id/bottomNav"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="@font/montserrat_medium"
+            android:text="@string/launcher_server_title"
+            android:textColor="#A9B6DA"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/serverName"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:fontFamily="@font/montserrat_bold"
+            android:maxLines="1"
+            android:text="@string/launcher_server_unknown"
+            android:textColor="#FFFFFF"
+            android:textSize="22sp" />
+
+        <TextView
+            android:id="@+id/serverStats"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:fontFamily="@font/montserrat_medium"
+            android:text="@string/launcher_players_unknown"
+            android:textColor="#C7D2F0"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/downloadText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:fontFamily="@font/montserrat_medium"
+            android:textColor="#8A97BE"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <ProgressBar
+            android:id="@+id/downloadProgress"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:max="100"
+            android:progressTint="#5D87FF"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/serverIp"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:fontFamily="@font/montserrat_medium"
+                android:maxLines="1"
+                android:text="@string/launcher_ip_unknown"
+                android:textColor="#8A97BE"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/startButton"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:background="@drawable/launcher_button_white"
+                android:backgroundTint="@null"
+                android:drawableStart="@drawable/ic_play_small"
+                android:drawablePadding="8dp"
+                android:fontFamily="@font/montserrat_bold"
+                android:minWidth="132dp"
+                android:paddingStart="18dp"
+                android:paddingEnd="22dp"
+                android:text="@string/launcher_play"
+                android:textAllCaps="false"
+                android:textColor="#0B1230"
+                android:textSize="15sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Нижняя панель: домой / играть / настройки. -->
+    <LinearLayout
+        android:id="@+id/bottomNav"
+        android:layout_width="0dp"
+        android:layout_height="68dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/launcher_nav"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <ImageButton
+            android:id="@+id/navHome"
+            android:layout_width="52dp"
+            android:layout_height="52dp"
+            android:background="@drawable/launcher_nav_active"
+            android:contentDescription="@string/launcher_refresh"
+            android:src="@drawable/ic_home" />
+
+        <Space
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <ImageButton
+            android:id="@+id/navPlay"
+            android:layout_width="58dp"
+            android:layout_height="58dp"
+            android:background="@drawable/launcher_play_circle"
+            android:contentDescription="@string/launcher_play"
+            android:src="@drawable/ic_play_triangle" />
+
+        <Space
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <ImageButton
+            android:id="@+id/navSettings"
+            android:layout_width="52dp"
+            android:layout_height="52dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/launcher_settings"
+            android:src="@drawable/ic_gear" />
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>
