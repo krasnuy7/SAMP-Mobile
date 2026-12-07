@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Диалог «Проверка файлов»: отчёт и две кнопки — докачка в приложении или архив с сайта. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/launcher_sheet"
+    android:orientation="vertical"
+    android:paddingStart="20dp"
+    android:paddingTop="10dp"
+    android:paddingEnd="20dp"
+    android:paddingBottom="18dp">
+
+    <View
+        android:layout_width="80dp"
+        android:layout_height="6dp"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginBottom="16dp"
+        android:background="@drawable/launcher_handle" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:fontFamily="@font/montserrat_bold"
+        android:text="@string/check_title"
+        android:textColor="#FFFFFF"
+        android:textSize="20sp" />
+
+    <TextView
+        android:id="@+id/checkStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:fontFamily="@font/montserrat_medium"
+        android:text="@string/check_in_progress"
+        android:textColor="#C7D2F0"
+        android:textSize="15sp" />
+
+    <ProgressBar
+        android:id="@+id/checkProgress"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:max="100"
+        android:progressTint="#5D87FF"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/checkDownload"
+        android:layout_width="match_parent"
+        android:layout_height="54dp"
+        android:layout_marginTop="16dp"
+        android:background="@drawable/launcher_button_white"
+        android:backgroundTint="@null"
+        android:fontFamily="@font/montserrat_bold"
+        android:text="@string/check_download"
+        android:textAllCaps="false"
+        android:textColor="#5D87FF"
+        android:textSize="15sp"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/checkClose"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:layout_marginTop="4dp"
+        android:background="@null"
+        android:fontFamily="@font/montserrat_bold"
+        android:text="@string/check_close"
+        android:textAllCaps="false"
+        android:textColor="#A9B6DA"
+        android:textSize="15sp" />
+</LinearLayout>

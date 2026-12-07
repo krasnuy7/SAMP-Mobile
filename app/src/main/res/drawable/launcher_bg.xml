@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Фон лончера: тёмно-синий градиент + мягкое свечение под арт (стиль SAMP Unity, наш синий). -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="90"
+                android:startColor="#0A0E24"
+                android:centerColor="#101A3C"
+                android:endColor="#1B2C5C" />
+        </shape>
+    </item>
+    <item
+        android:width="900dp"
+        android:height="900dp"
+        android:gravity="center">
+        <shape android:shape="oval">
+            <gradient
+                android:type="radial"
+                android:centerX="0.5"
+                android:centerY="0.5"
+                android:gradientRadius="450dp"
+                android:startColor="#2E5D87FF"
+                android:endColor="#005D87FF" />
+        </shape>
+    </item>
+</layer-list>

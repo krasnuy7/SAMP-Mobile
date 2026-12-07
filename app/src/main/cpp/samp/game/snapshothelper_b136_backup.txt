@@ -1,0 +1,2105 @@
+#include "../main.h"
+#include <cstdio>
+#include <cmath>
+#include <unistd.h>
+#include "game.h"
+#include "RW/RenderWare.h"
+#include "Streaming.h"
+#include "Scene.h"
+#include "VisibilityPlugins.h"
+#include "game/Models/ModelInfo.h"
+#include "game/Plugins/RpAnimBlendPlugin/RpAnimBlend.h"
+#include <GLES2/gl2.h>
+
+extern CGame* pGame;
+
+// JP-движок: клиентская CScene Scene никем не инициализируется (NULL), реальная
+// сцена движка — по адресу g_libGTASA + 0xCD0868 (см. game.cpp, Scences).
+static RpWorld* GetEngineWorld()
+{
+    return *reinterpret_cast<RpWorld**>(g_libGTASA + 0xCD0868);
+}
+
+// 0x784CD8 — RpSkinAtomicSetHAnimHierarchy (экспорт libGame.so). Дизасм:
+//   adrp x8,0x83e000 / ldr x8,[x8,#0x7c8] / ldrsw x8,[x8,#0x4] / str x1,[x0,x8]
+// то есть указатель на иерархию кладётся В САМ АТОМИК (x0), а не в клэмп.
+// Здесь стояло «отсюда и порваная иконка: иерархию получал только тот атомик,
+// на котором она нашлась». Версия мертва: у педа один атомик, а раздача
+// иерархии каждому — доказанный no-op (замер PEDPROBE: у клона и у мира один и
+// тот же указатель иерархии, hierFlags 0x3000 у обоих). Раздача оставлена как
+// страховка для многотомных моделей и как документированное соответствие
+// движковому CClumpModelInfo::CreateInstance (FUN_00630b64: если слот пуст,
+// берёт GetAnimHierarchyFromFrame(atomic->frame) и кладёт его в атомик).
+struct PedHierCtx
+{
+    RpHAnimHierarchy* clumpHier; // иерархия клэмпа — запасной вариант
+    int nSeen;                   // сколько атомиков обошли
+    int nSet;                    // скольким реально прописали иерархию
+};
+
+// Вешает иерархию скелета (RpSkin) на атомик клона. Вызывается только движковым
+// RpClumpForAllAtomics, поэтому полей структур здесь не читаем.
+static RpAtomic* PedSetHierarchyCB(RpAtomic* atomic, void* data)
+{
+    PedHierCtx* ctx = reinterpret_cast<PedHierCtx*>(data);
+    ++ctx->nSeen;
+
+    // На весь клэмп одна иерархия — берём именно ту, чьи матрицы пересчитает
+    // RpHAnimHierarchyUpdateMatrices() ниже. Искать персональную иерархию на
+    // каждом атомике нельзя: обновлённые матрицы достались бы не всем.
+    RpHAnimHierarchy* hier = ctx->clumpHier;
+    if (!hier)
+    {
+        hier = RpHAnimFrameGetHierarchy(static_cast<RwFrame*>(rwObjectGetParent(atomic)));
+    }
+
+    if (hier)
+    {
+        reinterpret_cast<void (*)(RpAtomic*, RpHAnimHierarchy*)>(g_libGTASA + 0x784CD8)(atomic, hier);
+        ++ctx->nSet;
+    }
+
+    // Возвращаем atomic, а НЕ nullptr: RpClumpForAllAtomics (0x746E20) на нулевом
+    // возврате ЗАВЕРШАЕТ обход — дизасм: blr x21 / cbnz x8,loop. Именно поэтому
+    // GetFirstAtomicCallback / GetFirstObjectCallback возвращают nullptr — им
+    // нужен ровно первый. Нам нужны все, поэтому обход продолжается.
+    return atomic;
+}
+
+// ЗАМЕР 12.09.2026 (b78/b80, состав геометрии и материалов) — ОТРАБОТАЛ, код снят.
+//
+// Печатал клон и живой пед рядом: flags, число вершин и треугольников, скин,
+// пайплайн, renderCallBack, и по каждой материи — текстуру, цвет, ambient и
+// diffuse. Результат: у клона и у мира геометрия — ОДИН И ТОТ ЖЕ указатель,
+// материал один, текстура BMOTR1 на месте, цвет ffffffff, колбэк штатный
+// RenderPedCB. Значит ни пустой текстуры (рисовалась бы цветом материала, то
+// есть белым), ни чужого пайплайна у нас нет. Итог — в b96 в CreatePedSnapShot.
+
+// СБРОС renderFrame СНЯТ (b97). Он обнулял atomic->renderFrame у всех атомиков
+// клона и был нужен только голому RpClumpRender: тот пропускает атомик, у
+// которого счётчик кадра уже проставлен (замер b80 — у мира не ноль, у клона
+// ноль), из-за чего кадр выходил пустым. С b92 клон рисуется движковым
+// RenderEntity(), а он к этому счётчику не обращается. Ни blackrussia, ни
+// декомпилированный клиент его не трогают, поэтому обнуление убрано — вместе с
+// ним ушло единственное место, где мы писали в поле атомика по несверенному
+// смещению.
+
+// TEMP-DIAG SKEL2 (снять после замера): разлёт узлов скелета.
+//
+// Печатает габарит 32 мировых матриц костей иерархии. Нужен ровно для одного:
+// увидеть ЧИСЛОМ, изменила ли композиция UpdateRpHAnim позу. Вызывается дважды
+// — сразу после раскладки анимации и сразу после композиции; разлёт у живого
+// педа в мире служит эталоном «правильной» позы.
+//
+// Про матрицу костей: RwMatrix — 0x40 байт, позиция лежит по +0x30.
+static void LogSkelSpread(const char* tag, RpClump* pClump)
+{
+    RpHAnimHierarchy* h = pClump ? GetAnimHierarchyFromSkinClump(pClump) : nullptr;
+    if (!h || !h->pMatrixArray || h->numNodes <= 0)
+    {
+        Log("[SKEL2] %s: иерархии нет", tag);
+        return;
+    }
+
+    const unsigned char* base = reinterpret_cast<const unsigned char*>(h->pMatrixArray);
+    float mn[3] = { 1e9f, 1e9f, 1e9f };
+    float mx[3] = { -1e9f, -1e9f, -1e9f };
+    // Раскладка RwMatrix (0x40): right @0x00, flags @0x0C, up @0x10, at @0x20,
+    // pos @0x30. Позиции мало: нормали скин-меша преобразует 3x3-часть той же
+    // матрицы, а скиннинг смотрит на flags — при rwMATRIXINTERNALIDENTITY
+    // (0x00020000) поворот пропускается и нормаль остаётся от позы покоя, отчего
+    // освещение даёт резкие клинья. Поэтому меряем и базис, и flags.
+    float bmn[3] = { 1e9f, 1e9f, 1e9f };
+    float bmx[3] = { -1e9f, -1e9f, -1e9f };
+    unsigned int flagSet[8];
+    int flagCount[8];
+    int nFlags = 0;
+    for (int i = 0; i < h->numNodes; ++i)
+    {
+        const unsigned char* m = base + i * 0x40;
+        const float* p = reinterpret_cast<const float*>(m + 0x30);
+        for (int k = 0; k < 3; ++k)
+        {
+            if (p[k] < mn[k]) mn[k] = p[k];
+            if (p[k] > mx[k]) mx[k] = p[k];
+        }
+        const float* rows = reinterpret_cast<const float*>(m);
+        for (int k = 0; k < 3; ++k)
+        {
+            const float* r = rows + (k == 0 ? 0 : (k == 1 ? 4 : 8));
+            float len = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+            if (len < bmn[k]) bmn[k] = len;
+            if (len > bmx[k]) bmx[k] = len;
+        }
+        unsigned int f = *reinterpret_cast<const unsigned int*>(m + 0x0C);
+        int j = 0;
+        for (; j < nFlags; ++j) if (flagSet[j] == f) { flagCount[j]++; break; }
+        if (j == nFlags && nFlags < 8) { flagSet[nFlags] = f; flagCount[nFlags] = 1; nFlags++; }
+    }
+    Log("[SKEL2] %s nodes=%d spread=(%.3f, %.3f, %.3f) min=(%.3f, %.3f, %.3f)",
+        tag, h->numNodes, mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2],
+        mn[0], mn[1], mn[2]);
+    Log("[SKEL3] %s basis right=[%.3f..%.3f] up=[%.3f..%.3f] at=[%.3f..%.3f] align=%d/%d",
+        tag, bmn[0], bmx[0], bmn[1], bmx[1], bmn[2], bmx[2],
+        (int)((reinterpret_cast<uintptr_t>(h->pMatrixArray) & 0xF) == 0),
+        (int)((reinterpret_cast<uintptr_t>(h->pMatrixArrayUnaligned) & 0xF) == 0));
+    for (int j = 0; j < nFlags; ++j)
+        Log("[SKEL3] %s flags=0x%08x x%d", tag, flagSet[j], flagCount[j]);
+}
+
+static bool g_bSkelLogged = false;
+
+// TEMP-DIAG b100 (снять/оставить по результату): лампа снимка в пути ПЕДА.
+//
+// Почему она снова под подозрением, хотя в b95 её «оправдали».
+// Замер b99 закрыл вопрос о клоне: в иконку намеренно рисовался ЖИВОЙ пед из
+// мира, перенесённый в точку клона (лог [WORLDSIDE] pos=(0.00, -2.25, 49.99)
+// до и после отрисовки), и он вышел РОВНО таким же рваным, как клон —
+// tools/i8_clone_vs_liveped.png. Значит клон, его иерархия, матрицы и анимация
+// ни при чём, дефект целиком в пути снимка. А в пути снимка от мирового пути
+// отличается РОВНО ОДНО: мир рисуется без нашей лампы, снимок — с ней.
+//
+// Прямое свидетельство уже было, но его утопили: замер b90 (tools/na.png,
+// nb.png) рисовал в одной иконке две фигуры — клон с лампой и живой пед БЕЗ
+// неё, — и живой пед вышел ИДЕАЛЬНЫМ. Тогда из этого сделали вывод «лампа
+// губит педа» и в b91 её убрали, а в b95 вернули по декомпиляции эталонов.
+// Вернули зря: довод b95 («оба эталонных клиента лампу держат») описывает
+// PC-клиенты 0.3.7 и blackrussia, а не этот мобильный порт, и он не отменяет
+// прямого замера b90. Проверить след раньше было нельзя: до b97 портрет губила
+// несобранная поза, и она маскировала всё остальное.
+//
+// Наша лампа — RpLightCreate(2) = rwLIGHTAMBIENT цвета (1,1,1,1), то есть
+// ЧИСТЫЙ БЕЛЫЙ на полной интенсивности, и в RenderWare вклад ambient-лампы
+// идёт в вершинный цвет как есть. Для предметов и машин это безвредно (их
+// геометрия приходит с prelit и свет не учитывает), а геометрия педа prelit не
+// имеет — она целиком окрашена динамическим светом (канарейка b78: снятие
+// rpGEOMETRYLIGHT увело меш в сплошной чёрный).
+// ЛАМПА СНИМКА — ВКЛЮЧЕНА, КАК В ОБОИХ ЭТАЛОНАХ (b115).
+//
+// Здесь стояло false, и это была единственная точка, где наш путь снимка
+// расходился с эталонным. Разбор по декомпиляции:
+//   CRenderTarget::Begin (ref_client_decompiled.c): сразу после RwCameraBeginUpdate
+//   идёт RpWorldAddLight(), а в CRenderTarget::End — RpWorldRemoveLight().
+//   blackrussia делает то же самое (snapshothelper.cpp:113 и :135).
+// Лампа добавляется БЕЗУСЛОВНО, для всех типов снимков, а не только для педа.
+//
+// Почему без неё рвёт именно пед. Геометрия педа приходит БЕЗ prelit (канарейка
+// b78: флаги 0x1000036, бит 0x08 не выставлен), то есть её цвет вершины целиком
+// берётся из динамического света, dot(N, L) по каждому источнику. Пед перенесён в
+// точку (0, -2.25, 50) — а свет в GTA:SA позиционный, и в этой точке он освещён
+// не так, как в мире, где тот же пед чист. Отсюда плоские треугольники с прямыми
+// рёбрами: это вершинная светотень по граням, а не текстура и не глубина. Лампа
+// эталона — RpLightCreate(2) = rwLIGHTAMBIENT цвета (1,1,1,1), то есть ровный
+// белый ambient на полной интенсивности: он не зависит ни от положения, ни от
+// нормалей, и возвращает цвет модели таким, каким его задумал автор.
+//
+// Прошлый замер b100 («лампа ничего не меняет») шёл ДО починки позы (b104),
+// когда портрет губила несобранная поза и маскировала всё остальное. Как и
+// нули b86 (отсев граней) и b95 (состояния) — они сняты до b104 и не годятся
+// как доказательства.
+//
+// Отдельная причина держать лампу: правило проекта требует универсальности для
+// ЛЮБЫХ серверов. Материалы чужих моделей могут не иметь ambient, и тогда без
+// лампы мы получим чёрный силуэт — а с ней цвет всегда корректен.
+// ЛАМПА СНЯТА В b126. РЕШАЮЩИЙ ДОВОД — НАЙДЕН В КОДЕ, А НЕ ПОДОБРАН.
+//
+// Всё, что написано выше про «оба эталона держат лампу», описывает ЧУЖИЕ
+// клиенты — PC 0.3.7 и blackrussia. А этот порт (и база, и samp.unity, и мы)
+// зовёт лампу так:
+//
+//     RpWorldAddLight(Scene.m_pRpWorld, m_light);
+//
+// где `Scene` — это SDK-глобал `CScene Scene;` из Scene.cpp. Файл Scene.cpp
+// целиком состоит из одной строки `CScene Scene;` — объект НИКОГДА не
+// инициализируется, значит m_pRpWorld в нём ВСЕГДА NULL, а RpWorldAddLight с
+// нулевым миром — пустышка.
+//
+// То есть в базе (а значит и у samp.unity) лампа НЕ ДОБАВЛЯЕТСЯ НИКОГДА.
+// Мы же подставили вместо NULL настоящий мир —
+//
+//     game.cpp:756: CScene& Scences = *reinterpret_cast<CScene*>(g_libGTASA + 0xCD0868);
+//
+// (наш GetEngineWorld() возвращает ровно это же) — и тем самым впервые в этой
+// линии клиентов лампа заработала. Это и есть лишний белый ambient на полной
+// интенсивности поверх модели.
+//
+// Почему это бьёт именно по контуру. Геометрия педа приходит БЕЗ prelit
+// (канарейка b78: флаги 0x1000036, бит 0x08 не выставлен) — её цвет целиком
+// берётся из динамического света. Замер кадра b125: остаточные бледные пиксели
+// лежат ТОНКИМИ ПОЛОСКАМИ ПО СИЛУЭТУ фигуры, а у эталона их ноль. Ровный
+// белый ambient поверх и без того освещённой модели выбеливает грани, чья
+// нормаль скользит вдоль луча зрения, — то есть контур.
+//
+// Про «без лампы будет чёрный силуэт»: это уже опровергнуто собственным
+// замером b92 — тогда лампа была снята, а клон всё равно выходил чёрным, пока
+// его не стали рисовать движковым RenderEntity(). То есть чернота шла от
+// RpClumpRender, а не от отсутствия лампы.
+static const bool kPedSnapshotLamp = false;
+
+// Окно камеры снимков. Конструктор камеры (строка 427) ставит ровно это
+// значение, больше его никто не меняет — поэтому здесь константа, а не чтение
+// структуры: RwCameraGetViewWindow в наших привязках нет (rwcore.cpp:45 — только
+// Set), а лезть в раскладку RwCamera вслепую нельзя.
+static const RwV2d kPedViewWindow = { 0.5f, 0.5f };
+
+// ЗАМЕР b112 — ОТРАБОТАЛ, ВЕРСИЯ МЕРТВА (фильтр/минификация).
+// Пед нарисован вдвое крупнее (окно 0.5 -> 0.25), клинья на груди выросли РОВНО
+// вместе с ним, до последнего треугольника. Значит они живут в пространстве
+// модели, а не в пикселях экрана, и точечная выборка текстуры тут ни при чём.
+// Попутно b111/b112 показали, что FILTER через RwRenderStateSet не управляется
+// (в b111 читался 1 даже после повторной установки) — но это тупиковая ветка.
+static const bool kPedZoomTest = false;
+
+// ЗАМЕР b113 — ОТРАБОТАЛ, ВЕРСИЯ МЕРТВА. Результат решающий: живой мировой пед,
+// который в мире идеально чист, через нашу камеру порван ровно так же, как клон
+// (tools/_b113_icon.png). Значит клон, скелет и скининг оправданы полностью, а
+// виноват путь отрисовки. Дальше он и привёл к корню — разрядности Z-буфера,
+// разбор в конструкторе камеры (RwRasterCreate ... rwRASTERTYPEZBUFFER).
+static const bool kDiagWorldPedInIcon = false;
+
+// ЗАМЕР 12.09.2026 (PEDPROBE, структура клона против живого педа) — ОТРАБОТАЛ,
+// код снят. Результат решающий: клон и мир СТРУКТУРНО ОДИНАКОВЫ.
+//   clone model=79 clump=0xb400007e08a70160 hier=0xb400007e08a2efe0
+//         hierFlags=0x00003000 nodes=32 matrixArray=0xb400007de8545200
+//   world model=79 clump=0xb400007e08a6dc60 hier=0xb400007e08a2ea60
+//         hierFlags=0x00003000 nodes=32 matrixArray=0xb400007de7f8ca00
+// У обоих ОДИН И ТОТ ЖЕ указатель геометрии 0xb400007de7fd6f00
+// (flags=0x01000036 v=839 tri=956 mats=1 morph=1 uvSets=1 vb=0xb400007de7fd70c0
+// mesh=0xb400007dea11bb00 morphTgt=0xb400007dea060af0 uv0=0x0), один материал
+// mat[0]=0xb400007de7fdc550, одна текстура 'BMOTR1' (растр 0xb400007dea133ad0,
+// 128x256x24, цвет FFFFFFFF). Флаги иерархии 0x3000 = UPDATEMODELLINGMATRICES |
+// UPDATELTMS у обоих.
+//
+// Что это закрыло: ни геометрия, ни материалы, ни текстура, ни флаги иерархии,
+// ни размер иерархии от мира не отличаются — разницу искать в них больше не
+// нужно, и версия «движок раздал атомикам разные иерархии» тоже мертва.
+// Что это НЕ означало: одинаковый hierFlags не говорит, что массивы матриц
+// внутри иерархий равны по значению. Именно там и оказалась разница (b97).
+
+// ЗАМЕР 12.09.2026 (b90, чтение фактических состояний рендера) — ОТРАБОТАЛ, код снят.
+//
+// Читал состояния обратно через RwRenderStateGet (движок его экспортирует,
+// RenderWare.cpp:111 резолвит) в точках "enter" и "after-defined". Результат:
+// набор везде ровно тот же, что движок оставил после мировой отрисовки —
+// persp=1 addr=1 filter=1 shade=2 ztest=1 zwrite=1 cull=1. То есть состояния
+// снимка НЕ отличаются от мировых, и ось «состояния» этой таблицей закрыта.
+
+// ЗАМЕР 12.09.2026 (b87, UV-сетка вместо текстуры педа) — ОТРАБОТАЛ, код снят.
+// Оба кадра (градиентная сетка tools/n6.png и сплошная белая tools/n7.png) дали
+// один и тот же вывод: иконка рисуется БЕЗ светотени, а тот же самый пед в мире
+// в том же кадре — объёмный. При сплошной белой текстуре любая поломка UV была
+// бы не видна, значит дело не в UV и не в текстуре: сломано освещение, и
+// причина найдена в b90 — наша собственная лампа в снимке педа.
+// ЗАМЕР 12.09.2026 (канарейка освещения, b78) — ОТРАБОТАЛА, код снят.
+// Снятие rpGEOMETRYLIGHT (0x20) с геометрии клона увело меш в СПЛОШНОЙ ЧЁРНЫЙ,
+// а силуэт при этом остался идеально целым. Отсюда два вывода:
+//   1) вершины стоят ПРАВИЛЬНО — «осколки» не геометрия;
+//   2) меш считается освещённым по нормалям, и цвет вершин берётся из dot(N, L):
+//      prelit-буфера у этой геометрии нет (флаги 0x1000036 без 0x08), поэтому
+//      без света пед чёрный. Значит «осколки» — цветовой артефакт освещения.
+
+// ЗАМЕР 12.09.2026 (bind-поза): снять иерархию со скин-атомика НЕЛЬЗЯ.
+//
+// Пробовали RpSkinAtomicSetHAnimHierarchy(atomic, nullptr) на всех скин-атомиках,
+// чтобы движок нарисовал голую bind-позу из DFF без скиннинга. Результат:
+// SIGSEGV code=1 (SEGV_MAPERR), fault addr 0x0, GameThread — на КАЖДОМ запуске
+// (PID 23768 -> 24463 -> 25103 -> 25372). Скиннинг-пайплайн разыменовывает
+// иерархию без проверки на null, поэтому снятие иерархии как способ отладки
+// негодно — иерархия обязана быть проставлена каждому скин-атомику.
+
+// ЗАМЕР 12.09.2026 (шаг анимации — корень): прежний код звал
+// RpAnimBlendClumpUpdateAnimations с шагом 100 СЕКУНД. У нашего клона анимация
+// назначена ([PEDCLUMP]: animInit=1, curAnim != NULL), поэтому такой шаг уводит
+// позу далеко за конец анимации и кости получают ключи из ниоткуда. У эталона
+// 0.3.7 та же строка безвредна ровно потому, что его свежему клону анимация НЕ
+// назначена: вызов не делает ничего, остаётся bind-поза из DFF — и меш целый.
+//
+// ИСПРАВЛЕНО 12.09.2026 (b93): шаг 0.0f — ТОЖЕ неверен. Ноль не отменяет
+// раскладку ключей по узлам: CAnimBlendClumpData непустой, и поза всё равно
+// бралась из клипа, которого этому педу никто не назначал, — отсюда и рваньё
+// (клинья на торсе, пятна на лице, зазубрины на джинсах). Правильный путь —
+// не звать обновление анимации ВООБЩЕ, как не зовёт его эталон: его
+// CPlayerPed::ClumpUpdateAnimations — пустая заглушка, и у нас ровно та же
+// (playerped.cpp:1130, тело закомментировано). Иерархия остаётся в bind-позе
+// из DFF. Разбор — в b93 в CreatePedSnapShot.
+//
+// ОПРОВЕРГНУТО 12.09.2026 (b97). Здесь стояло «дефекта отрисовки нет, пед в
+// иконке ЦЕЛЫЙ, плиты на торсе — камуфляж текстуры BMOTR1». Это неверно:
+// прямое сравнение с тем же персонажем в мире (tools/i2_vs_icon.png) показывает
+// сжатый торс и острые белые клинья, а не камуфляж. Верным из того замера
+// остаётся только побочное: [PEDFILT] — билинейная фильтрация (filter=0x2
+// LINEAR), растр 24-битный без сжатия (stride=384 = 128*3), то есть текстура
+// читается нормально. Фраминг по габаритной сфере тоже остаётся нужным — он
+// держит фигуру в кадре, как в эталоне screen11.png.
+//
+// Раздача иерархии атомикам (PedSetHierarchyCB) иконку НЕ чинила: она доказанно
+// ничего не меняет (см. комментарий у RpSkinAtomicSetHAnimHierarchy выше).
+// Причина дефекта — несобранные матрицы костей, разбор в b97 в CreatePedSnapShot.
+
+// Near-плоскость камеры снимка. Здесь стояло «корень рваной иконки» — версия
+// снята замером b84 (разбор ниже, в CreatePedSnapShot): точности 16-битного
+// буфера при near=0.675 хватает с запасом в 10-30 раз.
+//
+// Замер 12.09.2026: камера стояла с near=0.01 и far=300 — отношение 30000:1.
+// Точность буфера глубины падает как d^2/(near * 2^bits), то есть на дистанции
+// педа (2.25) шаг глубины выходит около 7.7 мм, а слои одежды в SA разнесены на
+// 1-3 мм (жилет над рубашкой, джинсы над ногами, борода над лицом). Отсюда
+// треугольные клинья подкладочного меша, пробивающего верхний слой. В мире тот
+// же пед чистый: там у камеры обычный near, и точности хватает.
+//
+// Берём near = 30% дистанции до модели. Точность растёт как 1/near, то есть
+// примерно в 100 раз, а сама модель остаётся далеко за плоскостью отсечения:
+// её ближняя точка лежит примерно на 0.55 дистанции.
+static void SetNearForDistance(RwCamera* pCamera, float fDistance)
+{
+    float fNear = fDistance * 0.3f;
+    if (!(fNear > 0.05f)) fNear = 0.05f;
+    RwCameraSetNearClipPlane(pCamera, fNear);
+}
+
+// ЗАМЕР b132 — РЕАЛЬНАЯ ГЛУБИНА МОДЕЛИ В ПРОСТРАНСТВЕ КАМЕРЫ.
+//
+// Вопрос, на который отвечает: где именно по глубине сидит модель и какой
+// отрезок занимает. Без этого нельзя зажать near/far вокруг неё, а это
+// последний неиспользованный рычаг точности: квант глубины пропорционален
+// (far-near)/(far*near). Сейчас n=0.675, f=300 — отношение 1.48. Если обжать
+// плоскости по модели, оно падает примерно до 0.11, то есть ещё ~13x поверх
+// b131. Картинка при этом не меняется вообще: near/far не участвуют в
+// проекции x/y (она зависит только от viewWindow и дистанции), они влияют
+// исключительно на отсечение и на раскладку буфера глубины.
+//
+// Считаем по ограничивающим сферам атомиков: центр переводим в мир
+// (RwV3dTransformPoint по LTM фрейма атомика), затем проецируем на ось взгляда
+// камеры — скалярное произведение с .at её LTM. По всем атомикам берём min/max
+// от (z - r) до (z + r).
+struct SPedDepthAccum
+{
+    float fMin;
+    float fMax;
+    int   nAtomics;
+    const RwMatrix* pCamLTM;
+};
+
+static RpAtomic* PedDepthAtomicCB(RpAtomic* pAtomic, void* pData)
+{
+    SPedDepthAccum* pAcc = (SPedDepthAccum*)pData;
+
+    RwFrame* pFrame = RpAtomicGetFrame(pAtomic);
+    if (!pFrame) return pAtomic;
+    RwMatrix* pLTM = RwFrameGetLTM(pFrame);
+    if (!pLTM) return pAtomic;
+
+    // Читаем поле напрямую, а не макросом RpAtomicGetBoundingSphere: макрос при
+    // выставленном rpINTERPOLATORDIRTYSPHERE зовёт _rpAtomicResyncInterpolatedSphere,
+    // которого нет в наших заголовках (в libGame.so он есть — 0x746954 — но
+    // объявления нет, и сборка падает на undeclared identifier). Клумп снимка
+    // статичен, интерполяции у него нет, поэтому сфера в поле всегда актуальна.
+    const RwSphere* pSphere = &pAtomic->boundingSphere;
+    RwV3d vCenter;
+    RwV3dTransformPoint(&vCenter, &pSphere->center, pLTM);
+
+    const float fDx = vCenter.x - pAcc->pCamLTM->pos.x;
+    const float fDy = vCenter.y - pAcc->pCamLTM->pos.y;
+    const float fDz = vCenter.z - pAcc->pCamLTM->pos.z;
+    const float fZ = fDx * pAcc->pCamLTM->at.x
+                   + fDy * pAcc->pCamLTM->at.y
+                   + fDz * pAcc->pCamLTM->at.z;
+
+    if (fZ - pSphere->radius < pAcc->fMin) pAcc->fMin = fZ - pSphere->radius;
+    if (fZ + pSphere->radius > pAcc->fMax) pAcc->fMax = fZ + pSphere->radius;
+    pAcc->nAtomics++;
+
+    return pAtomic;
+}
+
+// ЗАМЕР b136 — ЧЕМ РИСУЕТСЯ МЕШ.
+//
+// Замер b135 закрыл линию состояний: SHADE читается 2 (GOURAUD) и у педа, и у
+// предмета — значит освещение чистый случай от рваного не различает, и версия
+// b117 «клинья от света по разъехавшимся нормалям» мертва.
+//
+// Осталось единственное структурное отличие педа от предмета: у педа несколько
+// материалов (torso/head/legs/feet), у предмета один. А кремово-белые клинья
+// имеют ПРЯМЫЕ грани — то есть проходят по рёбрам, и в меше педа группы
+// треугольников разделены именно по материалам. Если у части материалов текстура
+// не пришла (NULL) или цвет не тот, RenderWare закрасит всю группу однотонно, и
+// граница ляжет ровно по рёбрам.
+//
+// Печатаем по каждому материалу: указатель, текстуру, её имя, цвет и флаги
+// геометрии (rpGEOMETRYNATIVE = 0x01000000 — вершины в платформенном буфере,
+// не в morphTarget).
+static RpAtomic* PedMaterialCB(RpAtomic* pAtomic, void* pData)
+{
+    int* pCount = (int*)pData;
+    RpGeometry* pGeom = RpAtomicGetGeometry(pAtomic);
+    if (!pGeom) return pAtomic;
+
+    const int n = pGeom->matList.numMaterials;
+    Log("[PEDMAT] atomic=%llX geom=%llX flags=%08X numMaterials=%d native=%s",
+        (unsigned long long)(uintptr_t)pAtomic,
+        (unsigned long long)(uintptr_t)pGeom,
+        (unsigned)pGeom->flags, n,
+        (pGeom->flags & 0x01000000) ? "YES" : "no");
+
+    // ЧАСТЬ 2 ЗАМЕРА b136 — КОСТИ.
+    //
+    // В PEDDEPTH стоит atomics=1. То есть весь пед — ОДИН атомик. Значит клинья
+    // идут ВНУТРИ одного атомика, а внутри одного атомика единственное, что может
+    // разложить меш на группы, — скин: у каждого треугольника свои индексы костей
+    // и свои веса. Если матрица какой-то кости вырождена (нулевая, единичная или
+    // мусор), все её треугольники схлопнутся/растянутся плоско — ровно «прямые
+    // грани внутри тела». У предмета скина нет — и он чистый.
+    //
+    // Печатаем иерархию и сами матрицы. Единичная = right(1,0,0) up(0,1,0)
+    // at(0,0,1) pos(0,0,0); нулевая = все нули; мусор виден как NaN/огромные числа.
+    RpSkin* pSkin = RpSkinGeometryGetSkin(pGeom);
+    RpHAnimHierarchy* pHier = RpSkinAtomicGetHAnimHierarchy(pAtomic);
+    Log("[PEDSKIN] atomic=%llX skin=%llX hier=%llX",
+        (unsigned long long)(uintptr_t)pAtomic,
+        (unsigned long long)(uintptr_t)pSkin,
+        (unsigned long long)(uintptr_t)pHier);
+
+    if (pHier)
+    {
+        Log("[PEDSKIN] flags=%08X numNodes=%d pMatrixArray=%llX parentFrame=%llX",
+            (unsigned)pHier->flags, pHier->numNodes,
+            (unsigned long long)(uintptr_t)pHier->pMatrixArray,
+            (unsigned long long)(uintptr_t)pHier->parentFrame);
+
+        if (pHier->pMatrixArray)
+        {
+            const int nn = pHier->numNodes < 24 ? pHier->numNodes : 24;
+            for (int b = 0; b < nn; b++)
+            {
+                const RwMatrix& m = pHier->pMatrixArray[b];
+                Log("[PEDSKIN]   bone#%d pos=(%.3f,%.3f,%.3f) rt=(%.3f,%.3f,%.3f) "
+                    "up=(%.3f,%.3f,%.3f) at=(%.3f,%.3f,%.3f)",
+                    b, m.pos.x, m.pos.y, m.pos.z,
+                    m.right.x, m.right.y, m.right.z,
+                    m.up.x, m.up.y, m.up.z,
+                    m.at.x, m.at.y, m.at.z);
+            }
+        }
+    }
+
+    for (int i = 0; i < n; i++)
+    {
+        RpMaterial* pMat = pGeom->matList.materials[i];
+        if (!pMat) { Log("[PEDMAT]   #%d <NULL>", i); continue; }
+
+        RwTexture* pTex = RpMaterialGetTexture(pMat);
+        Log("[PEDMAT]   #%d mat=%llX tex=%llX name='%s' color=%u,%u,%u,%u",
+            i,
+            (unsigned long long)(uintptr_t)pMat,
+            (unsigned long long)(uintptr_t)pTex,
+            pTex ? pTex->name : "<NULL>",
+            pMat->color.red, pMat->color.green, pMat->color.blue, pMat->color.alpha);
+    }
+
+    (*pCount)++;
+    return pAtomic;
+}
+
+// ЗАМЕР b105: выгрузить растр снимка в файл — этим делим «порвано в растре» и
+// «порвано при показе». Общие звенья уже сняты замерами: у иконок предметов
+// (tools/chk_item.png) тот же код, та же камера, тот же Z-буфер, та же очистка и
+// тот же квад DrawTextureUV дают ЧИСТУЮ картинку, а мировой пед той же модели
+// чист в мире. Подозрение сузилось ровно до двух мест: рендер педа в растр и
+// показ растра квадом.
+//
+// Масштаб показа посчитан заранее и снимает версию «портит минификация»: ячейка
+// 99.5x117.5 текстдравных единиц при экране 2400x1080 это 373x283 экранных
+// точки против растра 512x512, то есть показ идёт почти 1:1 (0.73 по X, 0.55 по
+// Y). Порвать картинку на смещённые полосы такое сжатие не может.
+//
+// Файл сырой: 4 байта "RSR1", затем int32 width/height/stride/format, дальше
+// пиксели построчно как лежат (stride может быть больше width*4). Каталог — тот
+// же, куда игра пишет logcat.txt (main.cpp:398), он точно доступен на запись.
+static const char* kPedRasterDumpPath = "/storage/emulated/0/GTA/ped_snap.raw";
+
+// ЗАМЕР b110: прочитать состояния отрисовки обратно. RwRenderStateGet пишет
+// значение в переданный указатель; для целочисленных состояний это RwInt32, но
+// берём uintptr_t и читаем младшие 32 бита — так верно при любой из двух
+// реализаций (запись 4 байт в младший адрес little-endian и запись полного
+// указателя). Единицы измерения — из immedi.h: ZTEST/ZWRITE 0/1, SHADEMODE
+// 2 = GOURAUD, FILTER 1 = NEAREST и 2 = LINEAR, CULL 1 = NONE и 2 = BACK,
+// ATEST 5 = GREATER, VALPHA 0/1.
+static void __attribute__((unused)) LogStates(const char* szTag)
+{
+    struct StateItem { const char* szName; RwRenderState state; };
+    static const StateItem items[] = {
+        { "ZTEST",    rwRENDERSTATEZTESTENABLE },
+        { "ZWRITE",   rwRENDERSTATEZWRITEENABLE },
+        { "SHADE",    rwRENDERSTATESHADEMODE },
+        { "FILTER",   rwRENDERSTATETEXTUREFILTER },
+        { "CULL",     rwRENDERSTATECULLMODE },
+        { "ATEST",    rwRENDERSTATEALPHATESTFUNCTION },
+        { "ATESTREF", rwRENDERSTATEALPHATESTFUNCTIONREF },
+        { "VALPHA",   rwRENDERSTATEVERTEXALPHAENABLE },
+        { "FOG",      rwRENDERSTATEFOGENABLE },
+    };
+
+    char szBuf[300];
+    size_t nUsed = 0;
+    szBuf[0] = 0;
+
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        uintptr_t uValue = 0;
+        if (RwRenderStateGet) RwRenderStateGet(items[i].state, &uValue);
+        const int nWritten = snprintf(szBuf + nUsed, sizeof(szBuf) - nUsed,
+                                      "%s=%u ", items[i].szName, (unsigned)(uValue & 0xFFFFFFFFu));
+        if (nWritten <= 0 || (size_t)nWritten >= sizeof(szBuf) - nUsed) break;
+        nUsed += (size_t)nWritten;
+    }
+
+    Log("[ST] %s %s", szTag, szBuf);
+}
+
+// КОРЕНЬ ВСЕХ ПУСТЫХ ЗАМЕРОВ (b119). Прямой glXxx из нашего .so НЕ РАБОТАЕТ —
+// и это свойство не камерной текстуры, а движка. У него СВОЙ слой GL: в
+// libGame.so лежат 115 функций emu_gl* — собственная immediate-mode реализация
+// (emu_glBegin/emu_glVertex3f/emu_glColor4ub/emu_glNormal3f/emu_glLight*/
+// emu_glMatrixMode, батчинг через emu_ArraysDrawCurrent, скиннинг через
+// emu_SkinSetMatrices/emu_InternalSkinGetMatrices). Игру рисует ЭТОТ слой, а не
+// системный libGLESv2. Поэтому glGetIntegerv/glReadPixels из libsamp.so уходят в
+// чужой диспетчер: на нашей нити он не настроен, вызовы не пишут ничего и
+// возвращают что попало. Прямое доказательство — замер b118: все значения
+// остались ровно теми, какими их инициализировали (-1), а
+// glCheckFramebufferStatus вернул 0x0, то есть не статус.
+// Отсюда же пустая CPU-тень RwRasterLock (b105) и нули glReadPixels (b106) —
+// оба захода читали не тот GL, и «нет глубины» из них не следует.
+//
+// Зато отсюда следует другое, и это КЛЮЧ КО ВСЕМ НУЛЯМ СРАЗУ: если состояния
+// RwRenderStateSet в это окно не доходят, то z-буфер (b114), ZTEST+ZWRITE
+// (b116), SHADEMODE (b117), отсев граней (b86), альфа-тест (b108) и лампа
+// (b100/b115) обязаны были дать ровно ноль — что и наблюдалось пять раз
+// подряд. Камера при этом меняет кадр (b112, 89% пикселей), потому что камера
+// для движка — данные, а не состояние. Пять нулей и один плюс — это не пять
+// неудач, это один и тот же факт, который я не хотел читать.
+//
+// Рабочий канал — функции самого движка по адресу. Адреса сверены не по
+// syms.txt на веру, а по НАШЕМУ бинарю (llvm-nm -D по
+// jniLibs/arm64-v8a/libGame.so): emu_glReadPixels=0x7337dc,
+// emu_glGetFloatv=0x739e1c, emu_glGetError=0x739910 — совпало до байта.
+// Вызывать ОБЯЗАТЕЛЬНО внутри RwCameraBeginUpdate..RwCameraEndUpdate, пока
+// цель камеры привязана: после EndUpdate прочитаем экран, а не снимок.
+static void DumpFrameGL(const char* szPath)
+{
+    typedef void (*EmuReadPixels_t)(int, int, int, int, unsigned, unsigned, void*);
+    typedef void (*EmuGetFloatv_t)(unsigned, float*);
+    typedef unsigned (*EmuGetError_t)(void);
+
+    const EmuReadPixels_t emuReadPixels = (EmuReadPixels_t)(g_libGTASA + 0x7337dc);
+    const EmuGetFloatv_t emuGetFloatv = (EmuGetFloatv_t)(g_libGTASA + 0x739e1c);
+    const EmuGetError_t emuGetError = (EmuGetError_t)(g_libGTASA + 0x739910);
+
+    // Размер — тот же, каким создан растр снимка (RwRasterCreate 512,512 выше).
+    const int w = 512;
+    const int h = 512;
+    const size_t cb = (size_t)w * (size_t)h * 4;
+    // calloc, а не malloc: нулевой буфер здесь ЧИТАЕТСЯ однозначно. После b106
+    // нули ничего не значили (вызов был мёртв), здесь они будут означать, что
+    // не записала уже функция движка.
+    unsigned char* pPixels = (unsigned char*)calloc(cb, 1);
+    if (!pPixels) { Log("[DUMP] oom %u bytes", (unsigned)cb); return; }
+
+    float vp[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+    const unsigned err0 = emuGetError();
+    emuGetFloatv(0x0BA2 /*GL_VIEWPORT*/, vp);
+    emuReadPixels(0, 0, w, h, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, pPixels);
+    const unsigned err1 = emuGetError();
+
+    unsigned ck = 0; unsigned nNonZero = 0;
+    unsigned char bMin = 255, bMax = 0;
+    for (size_t i = 0; i < cb; i++) {
+        const unsigned char v = pPixels[i];
+        ck = ck * 131u + v;
+        if (v) nNonZero++;
+        if (v < bMin) bMin = v;
+        if (v > bMax) bMax = v;
+    }
+
+    FILE* f = fopen(szPath, "wb");
+    if (!f) {
+        Log("[DUMP] fopen failed: %s", szPath);
+    } else {
+        const int hdr[4] = { w, h, w * 4, 0 };
+        fwrite("RSR1", 1, 4, f);
+        fwrite(hdr, sizeof(int), 4, f);
+        // GL отдаёт строки снизу вверх — на PC перевернём.
+        fwrite(pPixels, 1, cb, f);
+        fclose(f);
+    }
+    free(pPixels);
+
+    Log("[DUMP] emu vp=(%.0f,%.0f,%.0f,%.0f) %dx%d nonzero=%u min=%u max=%u ck=0x%08x err=%x->%x",
+        vp[0], vp[1], vp[2], vp[3], w, h, nNonZero, bMin, bMax, ck, err0, err1);
+}
+
+CSnapShotHelper::CSnapShotHelper()
+{
+    m_camera = 0;
+    m_light = 0;
+    m_frame = 0;
+    m_zBuffer = 0;
+    m_raster = 0;
+
+    SetUpScene();
+}
+
+void CSnapShotHelper::SetUpScene()
+{
+    // RpLightCreate
+    m_light = RpLightCreate(2);
+    if (m_light == 0) return;
+    float rwColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    // RpLightSetColor
+    RpLightSetColor(m_light, reinterpret_cast<const RwRGBAReal *>(rwColor));
+
+    // РАЗРЯДНОСТЬ Z-БУФЕРА — КОРЕНЬ РВАНОЙ ИКОНКИ (b114).
+    //
+    // Здесь стояло 32, и это ломало тест глубины целиком. В GLES2 формата
+    // GL_DEPTH_COMPONENT32 НЕ СУЩЕСТВУЕТ: glRenderbufferStorage отказывает с
+    // GL_INVALID_ENUM, буфер глубины к FBO не привязывается, а FBO при этом
+    // остаётся полным — поэтому кадр рисовался, но БЕЗ ГЛУБИНЫ. Слои одежды
+    // (жилет над рубашкой, джинсы над ногами) перемешивались целыми
+    // треугольниками, и это ровно то, что видно в иконке: прямые рёбра,
+    // острые вершины, белые клинья рубашки сквозь жилет.
+    //
+    // Замер b113 поставил точку: ЖИВОЙ мировой пед, который в мире идеально
+    // чист, через нашу камеру порван точно так же. Значит дело не в клоне, не
+    // в скелете и не в скининге, а в пути отрисовки — и единственное, чего в
+    // нём не было, это рабочей глубины.
+    //
+    // 0 = «как удобно железу»: ровно так это делает эталон,
+    // CRenderTarget::InitialiseScene(): RwRasterCreate(256, 256, 0, 1) — размер
+    // буфера глубины, флаг 1 = rwRASTERTYPEZBUFFER, и присваивание в то же поле
+    // camera->zBuffer (смещение 100; frameBuffer — 96). Заодно это объясняет,
+    // почему все прошлые замеры дали ноль: отсев задних граней (b86), блок
+    // текстурных состояний (b95), альфа-тест (b108) — ни одно из них не может
+    // ничего изменить, когда тест глубины не работает в принципе.
+    // ВОЗВРАТ К ЭТАЛОНУ (b124): было 512x512. База — 256x256, и это ПЕРВОЕ из
+    // расхождений раздела 6 хэндоффа. Размер буфера глубины задаёт квантование
+    // Z: у 512 шаг мельче, но при near=0.01 точности всё равно не хватает, и
+    // поверхности, стоящие вплотную (полы жилета, слои одежды), начинают
+    // пробивать друг друга — это и есть белые треугольники на груди в кадре.
+    m_zBuffer = RwRasterCreate(256, 256, 0, rwRASTERTYPEZBUFFER);
+    m_camera = RwCameraCreate();
+    m_frame = RwFrameCreate();
+    CVector v = { 0.0f, 0.0f, 50.0f };
+    RwFrameTranslate(m_frame, &v, rwCOMBINEPRECONCAT);
+    CVector v1 = { 1.0f, 0.0f, 0.0f };
+    RwFrameRotate(m_frame, &v1, 90.0f, rwCOMBINEPRECONCAT);
+
+    if (!m_camera) return;
+    if (!m_frame) return;
+
+    m_camera->zBuffer = m_zBuffer;
+
+    _rwObjectHasFrameSetFrame(m_camera, m_frame);
+    RwCameraSetFarClipPlane(m_camera, 300.0f);
+    // Near-плоскость здесь только запасное значение: каждый снимок выставляет
+    // её сам по своей дистанции до модели — см. SetNearForDistance ниже.
+    RwCameraSetNearClipPlane(m_camera, 0.1f);
+    RwV2d view = { 0.5f, 0.5f };
+    RwCameraSetViewWindow(m_camera, &view);
+    RwCameraSetProjection(m_camera, rwPERSPECTIVE);
+    // ЗАМЕР b127 — ЭТА СТРОКА НЕСУЩАЯ, НЕ УБИРАТЬ.
+    //
+    // Гипотеза была: камера снимка попадает в реальный список камер мира и
+    // живёт там вечно (RpWorldRemoveCamera мы не зовём, SetUpScene зовётся один
+    // раз), это лишняя сущность — убрать. Убрали (подставили Scene.m_pRpWorld,
+    // а он NULL, RpWorldAddCamera уходит в no-op) — и модель в иконке вышла
+    // СПЛОШНЫМ ЧЁРНЫМ СИЛУЭТОМ: замер кадра дал тело 7031 пиксель со средним
+    // (0,0,0), std 5.2, 100% пикселей темнее 60. Против 2700 пикселей со средним
+    // (53,60,69) до правки. Контур тот же, заливка чёрная.
+    //
+    // Причина: у геометрии педа нет prelit-цветов (канарейка b78: флаги
+    // 0x1000036 без 0x08), цвет вершины считается как dot(N, L) по мировым
+    // источникам. Именно RpWorldAddCamera(world, camera) вводит камеру снимка в
+    // мир движка, и через неё снимок получает этот свет. Без неё RenderEntity
+    // рисует без освещения — тот самый «чёрный клон» из b90/b92.
+    // Правка откачена, строка возвращена как была.
+    if (RpWorld* pWorld = GetEngineWorld()) RpWorldAddCamera(pWorld, m_camera);
+}
+
+// ЗАМЕР 12.09.2026 (пайплайн отрисовки): AtomicDefaultRenderCallBack (0x7468FC)
+// состоит из ldr x0,[atomic,#0xa0] (atomic->pipeline) / cbnz / иначе дефолтный
+// из глобалов / bl RxPipelineExecute(pipeline, atomic, 1). Пед идёт через тот же
+// путь (CVisibilityPlugins::RenderEntity) и рисуется правильно, значит дефолтный
+// пайплайн рабочий и подозрение на мусор в atomic->pipeline снято. Глобалы
+// движка НЕ читаем: в дизасме после ldr x8,[x8,#0x3b0] идёт ВТОРОЙ ldr x8, и
+// без него получается мусорный указатель — на этом 11.09.2026 в 18:23:14 был
+// SIGSEGV по адресу 0x7660fd75a8 (base+0x50, x9=0x7660fd7558).
+
+// 0.3.7
+RwTexture* CSnapShotHelper::CreateObjectSnapShot(int iModel, uint32_t dwColor, CVector* vecRot, float fZoom)
+{
+    if(iModel > 20000 || iModel <= 0) return nullptr;
+
+    Log("CreateObjectSnapShot: %d, %f, %f, %f", iModel, vecRot->x, vecRot->y, vecRot->z);
+
+    // Check if model exists and is valid
+    if (!CModelInfo::GetModelInfo(iModel)) {
+        Log("Model %d not found", iModel);
+        return nullptr;
+    }
+
+    CStreaming::TryLoadModel(iModel);
+
+    // Wait for model to load
+    int timeout = 50;
+    while (!CStreaming::IsModelLoaded(iModel) && timeout > 0) {
+        CStreaming::LoadAllRequestedModels(false);
+        usleep(10000);
+        timeout--;
+    }
+
+    if (!CStreaming::IsModelLoaded(iModel)) {
+        Log("Model %d failed to load", iModel);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // JP-движок: IsModelLoaded может врать для кастомных моделей — реальный
+    // признак загруженного DFF это инстанцированный RwObject (как в object.cpp).
+    // Без него CreateInstance упадёт на мусоре (SIGILL на 18875).
+    CBaseModelInfo* pModelInfoCheck = CModelInfo::GetModelInfo(iModel);
+    if (!pModelInfoCheck || !pModelInfoCheck->m_pRwObject) {
+        Log("Model %d no rwObject, skip snapshot", iModel);
+        return nullptr;
+    }
+
+    auto pRwObject = ModelInfoCreateInstance(iModel);
+    if (pRwObject == nullptr) {
+        Log("pRwObject no rw object");
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    RwRaster* raster = RwRasterCreate(512, 512, 32, rwRASTERFORMAT8888 | rwRASTERTYPECAMERATEXTURE);
+    if (!raster) {
+        Log("Failed to create raster");
+        DestroyAtomicOrClump(reinterpret_cast<uintptr_t>(pRwObject));
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // RwTextureCreate
+    RwTexture* bufferTexture = RwTextureCreate(raster);
+    if (!bufferTexture) {
+        Log("Failed to create texture");
+        RwRasterDestroy(raster);
+        DestroyAtomicOrClump(reinterpret_cast<uintptr_t>(pRwObject));
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // Радиус и центр модели — из колмодели, как в 0.3.7 (CreateObjectSnapShot).
+    // Но у КАСТОМНЫХ моделей колмодели может не быть вовсе (см. Kuzia Col Fix —
+    // ResetColSlot отравленного ColDef), и прежняя заглушка «radius = 1.0»
+    // ломала масштаб превью. Замер 11.09.2026: модель 18875 (радиус геометрии
+    // 0.0801) получала radius=1.000, дистанцию -2.35 и занимала 6.8% кадра
+    // (0.1602/2.35) — в ячейке 126 px это 8 px: «предмет вроде есть, но
+    // крошечный». Геометрия — честный источник: у моделей С колмоделью
+    // boundingSphere атомика с ней совпадает (19478: кол 0.141, атом 0.1414),
+    // поэтому подменяем только ОТСУТСТВУЮЩИЙ источник, а не сам радиус.
+    RpAtomic* pAtomBound = (pRwObject->type == rpATOMIC)
+        ? reinterpret_cast<RpAtomic*>(pRwObject)
+        : GetFirstAtomic(reinterpret_cast<RpClump*>(pRwObject));
+
+    CColModel* pColModel = CModelInfo::GetModelInfo(iModel)->m_pColModel;
+    float fRadius;
+    CVector vecCenter;
+
+    if (pColModel) {
+        fRadius = pColModel->GetBoundRadius();
+        vecCenter = pColModel->GetBoundCenter();
+    } else if (pRwObject->type == rpATOMIC) {
+        const RwSphere& s = reinterpret_cast<RpAtomic*>(pRwObject)->boundingSphere;
+        fRadius = s.radius;
+        vecCenter = CVector{ s.center.x, s.center.y, s.center.z };
+    } else {
+        // Кламп (составная модель): берём сферу ВСЕЙ модели, а не первой
+        // попавшейся детали. bUseLTM=false — локальные координаты кадра,
+        // а кадр мы позиционируем сами ниже.
+        RwSphere s = { { 0.0f, 0.0f, 0.0f }, 0.0f };
+        RpClumpGetBoundingSphere(reinterpret_cast<RpClump*>(pRwObject), &s, false);
+        fRadius = s.radius;
+        vecCenter = CVector{ s.center.x, s.center.y, s.center.z };
+        if (!(fRadius > 0.0f) && pAtomBound) {
+            fRadius = pAtomBound->boundingSphere.radius;
+            vecCenter = CVector{ pAtomBound->boundingSphere.center.x,
+                                 pAtomBound->boundingSphere.center.y,
+                                 pAtomBound->boundingSphere.center.z };
+        }
+    }
+
+    // Клэмпов радиуса в 0.3.7 нет — они наши и они же подменяли масштаб.
+    // Формула ниже не делит на радиус, вырождения нет; оставляем только
+    // защиту от нуля и NaN (проверка через !(x > 0) ловит и то, и другое).
+    if (!(fRadius > 0.0f)) fRadius = 0.01f;
+
+    RwFrame* parent = static_cast<RwFrame *>(pRwObject->parent);
+    if(!parent) {
+        Log("No parent frame");
+        if (bufferTexture) RwTextureDestroy(bufferTexture);
+        DestroyAtomicOrClump(reinterpret_cast<uintptr_t>(pRwObject));
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // Камера смотрит с viewWindow 0.5x0.5, т.е. на дистанции |d| в кадр
+    // помещается ровно |d| юнитов. Дистанция 0.1 + 2.25*radius подобрана в
+    // 0.3.7 так, чтобы предмет занимал ~70-85% кадра.
+    // Клэмпа снизу здесь быть НЕ должно: форк добавлял «if (fCamDistance >
+    // -0.5f) fCamDistance = -2.0f» — для мелких моделей (radius 0.141)
+    // естественная дистанция -0.417 подменялась на -2.0 и предмет рисовался
+    // точкой в 14% кадра вместо 68%. Оставляем только защиту от -inf/NaN.
+    float fCamDistance = (-0.1f - fRadius * 2.25f) * fZoom;
+    // Порог -250, а не -50: дальняя плоскость камеры — 300, так что крупные
+    // модели (radius > 22) в неё ещё помещаются целиком. Клэмп на -50 резал
+    // их и рисовал великаном.
+    if (!(fCamDistance > -250.0f)) fCamDistance = -250.0f;
+
+    if (parent)
+    {
+        // Позиция — как в 0.3.7 (CreateObjectSnapShot исходного клиента):
+        // модель ставится ПЕРЕД камерой, из позиции вычитается центр её
+        // колмодели, чтобы предмет оказался в центре кадра. Углы поворота в
+        // позицию НЕ входят — они применяются к самой модели (в форке они
+        // прибавлялись к координатам: при rot.z=90 предмет уезжал на 90 юнитов
+        // из кадра и иконка не рисовалась вовсе).
+        RwV3d v = {
+                -vecCenter.x,
+                fCamDistance,
+                50.0f - vecCenter.z
+        };
+        RwFrameTranslate(parent, &v, rwCOMBINEPRECONCAT);
+
+        // RwFrameRotate с НУЛЕВОЙ осью (было: vec = {0,0,0}) даёт вырожденную
+        // матрицу — движок нормализует ось, получает NaN и модель не рисуется.
+        // Оси задаём явно, как в исходном клиенте.
+        RwV3d axisX = { 1.0f, 0.0f, 0.0f };
+        RwV3d axisY = { 0.0f, 1.0f, 0.0f };
+        RwV3d axisZ = { 0.0f, 0.0f, 1.0f };
+
+        if (vecRot->x != 0.0f && vecRot->x >= -360.0f && vecRot->x <= 360.0f) {
+            RwFrameRotate(parent, &axisX, vecRot->x, rwCOMBINEPRECONCAT);
+        }
+        if (vecRot->y != 0.0f && vecRot->y >= -360.0f && vecRot->y <= 360.0f) {
+            RwFrameRotate(parent, &axisY, vecRot->y, rwCOMBINEPRECONCAT);
+        }
+        if (vecRot->z != 0.0f && vecRot->z >= -360.0f && vecRot->z <= 360.0f) {
+            RwFrameRotate(parent, &axisZ, vecRot->z, rwCOMBINEPRECONCAT);
+        }
+
+        // Модель вне мира: пересчёт иерархии делаем явно, до рендера.
+        RwFrameUpdateObjects(parent);
+    }
+
+    m_camera->frameBuffer = raster;
+    CVisibilityPlugins::SetRenderWareCamera(m_camera);
+
+    // Clear with safety
+    // Цвет сервера раскладывается по байтам БЕЗ перестановки: младший = red,
+    // затем green, blue, старший = alpha. Проверено по эталону screen11.png
+    // (лагерь SAMP Unity на этом же сервере): фон превью FF332727 отрисован как
+    // (39,39,51), фон панели FF271D1D — как (29,29,39). Прежний разбор
+    // (red=>>24, alpha=&0xFF) давал превью (255,51,39) при alpha=0x27 — то есть
+    // полупрозрачную КРАСНУЮ заливку на месте левой половины инвентаря.
+    RwRGBA clearColor;
+    clearColor.red = dwColor & 0xFF;
+    clearColor.green = (dwColor >> 8) & 0xFF;
+    clearColor.blue = (dwColor >> 16) & 0xFF;
+    clearColor.alpha = (dwColor >> 24) & 0xFF;
+
+    RwCameraClear(m_camera, &clearColor, rwCAMERACLEARZ | rwCAMERACLEARIMAGE);
+
+    // Окно камеры не трогаем: бокс ТД задаёт сервер, и растяжение квадратного
+    // растра по его сторонам — это и есть поведение 0.3.7 и эталона. А вот
+    // near-плоскость обязана соответствовать дистанции, иначе буфер глубины
+    // теряет точность и слои модели «рвутся» (см. SetNearForDistance).
+    SetNearForDistance(m_camera, fCamDistance < 0.0f ? -fCamDistance : fCamDistance);
+
+    if (!RwCameraBeginUpdate(m_camera)) {
+        Log("Failed to begin camera update");
+        if (bufferTexture) RwTextureDestroy(bufferTexture);
+        DestroyAtomicOrClump(reinterpret_cast<uintptr_t>(pRwObject));
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // Лампа снимка. Предметам и машинам она безвредна: их геометрия приходит с
+    // prelit-буфером и свет не учитывает. Геометрия педа prelit не имеет, и там
+    // эту лампу подавать нельзя — разбор в b91 у RpClumpRender в CreatePedSnapShot.
+    RpWorld* pWorld = GetEngineWorld();
+    if (pWorld) RpWorldAddLight(pWorld, m_light);
+
+    // Safely set render states
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATESHADEMODE, (void*)rwSHADEMODEGOURAUD);
+    RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, (void*)0);
+    RwRenderStateSet(rwRENDERSTATECULLMODE, (void*)rwCULLMODENACULLMODE);
+    RwRenderStateSet(rwRENDERSTATEFOGENABLE, (void*)FALSE);
+
+    // DefinedState
+    DefinedState();
+
+    // Safely render
+    if (pRwObject) {
+        RenderClumpOrAtomic((uintptr_t)pRwObject);
+    }
+
+    RwCameraEndUpdate(m_camera);
+
+    if (RpWorld* pWorld = GetEngineWorld()) RpWorldRemoveLight(pWorld, m_light);
+    DestroyAtomicOrClump(reinterpret_cast<uintptr_t>(pRwObject));
+    CStreaming::RemoveModelIfNoRefs(iModel);
+
+    return bufferTexture;
+}
+
+// 0.3.7
+RwTexture* CSnapShotHelper::CreatePedSnapShot(int iModel, uint32_t dwColor, CVector* vecRot, float fZoom)
+{
+    if (iModel <= 0 || iModel > 20000) return nullptr;
+
+    Log("Ped snapshot: %d", iModel);
+
+    // ЗАМЕР 12.09.2026 (аргументы запроса): полигон и иконка инвентаря — это
+    // ОДИН И ТОТ ЖЕ вызов. [PEDARG] для обоих дал model=79 zoom=1.0000
+    // rot=(0 0 0); фон различается только цветом (иконка приходит от текстдрава
+    // с dwBackgroundColor=FF332727, полигон — с FF000000). Отсюда вывод: иконка
+    // рисуется тем же кадром, что и полигон, и отдельного «иконочного» пути
+    // отрисовки искать не нужно.
+
+    // Validate and load model
+    if (!CModelInfo::GetModelInfo(iModel)) {
+        Log("Ped model %d not found", iModel);
+        return nullptr;
+    }
+
+    CStreaming::TryLoadModel(iModel);
+
+    int timeout = 50;
+    while (!CStreaming::IsModelLoaded(iModel) && timeout > 0) {
+        CStreaming::LoadAllRequestedModels(false);
+        usleep(10000);
+        timeout--;
+    }
+
+    if (!CStreaming::IsModelLoaded(iModel)) {
+        Log("Ped model %d failed to load", iModel);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // JP-движок: как в object-пути — реальный признак загруженного DFF это
+    // инстанцированный RwObject. Без него CreateInstance/рендер упадут.
+    // Проверка ОБЯЗАНА идти ПОСЛЕ загрузки: m_pRwObject появляется только
+    // когда модель реально загружена, поэтому прежний порядок (сначала
+    // проверка, потом TryLoadModel) не давал загрузить скин, которого ещё нет
+    // в стриме, — снапшот педа падал с «no rwObject» и иконка не рисовалась
+    // вовсе, пока этот же скин не подтянет мир.
+    CBaseModelInfo* pModelInfoCheck = CModelInfo::GetModelInfo(iModel);
+    if (!pModelInfoCheck || !pModelInfoCheck->m_pRwObject) {
+        Log("Ped model %d no rwObject, skip snapshot", iModel);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // ВОЗВРАТ К ЭТАЛОНУ (b124): было 512x512, база — 256x256. Растр обязан
+    // совпадать по размеру с z-буфером: у базы оба 256, и это конфигурация,
+    // в которой иконка у samp.unity чистая.
+    RwRaster* raster = RwRasterCreate(256, 256, 32, rwRASTERFORMAT8888 | rwRASTERTYPECAMERATEXTURE);
+    if (!raster) {
+        Log("Failed to create raster");
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // RwTextureCreate
+    RwTexture* bufferTexture = RwTextureCreate(raster);
+    if (!bufferTexture) {
+        Log("Failed to create texture");
+        RwRasterDestroy(raster);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    CPlayerPed* pPed = new CPlayerPed(208, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (!pPed || !pPed->m_pPed) {
+        Log("Failed to create ped");
+        if (pPed) delete pPed;
+        RwTextureDestroy(bufferTexture);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    float posZ = iModel == 162 ? 50.15f : 50.05f;
+    float fZoomClamped = fZoom;
+    if (fZoomClamped < 0.1f) fZoomClamped = 0.1f;
+    if (fZoomClamped > 10.0f) fZoomClamped = 10.0f;
+
+    // ЭТАЛОН, ДОСЛОВНО (b125). Оба клэмпа как в базовом проекте
+    // (SAMP-Mobile-kuzia/.../snapshothelper.cpp). Верхний при живом fZoom=1
+    // не срабатывает никогда, но он есть в эталоне — держим для точного
+    // совпадения поведения на любом сервере, где fZoom придёт мелким.
+    float posY = fZoomClamped * -2.25f;
+    if (posY > -0.5f) posY = -1.0f;
+    if (posY < -20.0f) posY = -20.0f;
+
+    pPed->m_pPed->SetPosn(0.0f, posY, posZ);
+    pPed->SetModelIndex(iModel);
+    pPed->m_pPed->SetCollisionChecking(false);
+
+    // СНЯТО В b125 — ЗДЕСЬ СТОЯЛ ВТОРОЙ SetPosn.
+    //
+    // Было: после SetModelIndex пед переставлялся ещё раз, на z = 50 - центр
+    // габаритной сферы клона (49.08..50.0 вместо эталонных 50.05), и следом
+    // звались UpdateRW() + UpdateRwFrame(). Ни одного из этих трёх вызовов в
+    // эталоне нет: база делает РОВНО ОДИН SetPosn(0, posY, 50.05) ДО
+    // SetModelIndex и на этом заканчивает.
+    //
+    // Что это ломало. UpdateRwFrame пишет матрицу в RwFrame уже ПОСЛЕ того, как
+    // SetModelIndex собрал скелет клона. Скиннинг берёт мировую матрицу из
+    // Frame, а матрицы костей — из иерархии RpSkin; сдвинув Frame мимо скелета,
+    // мы получаем рассогласование: часть вершин тянется по старой мировой
+    // матрице, часть по новой. Именно так выглядят белые клинья и разрывы на
+    // джинсах — треугольники, растянутые между двумя положениями.
+    //
+    // Плюс сфера ставила педа на ~1.0 ближе к камере (центр сферы выше стоп),
+    // из-за чего кадр расходился с эталоном по масштабу: замер кадра b124 дал
+    // ширину фигуры 156 px против 150 px у samp.unity при одинаковой высоте.
+    //
+    // Прошлые заметки называли это «фреймингом» и «симметрией кадра». Симметрию
+    // даёт не подгонка Z, а окно камеры — оно в обоих клиентах одно и то же.
+
+    // СНЯТО В b125 — ЗДЕСЬ БЫЛА РАЗДАЧА ИЕРАРХИИ ПО АТОМИКАМ.
+    //
+    // Было: RpClumpForAllAtomics + PedSetHierarchyCB, который звал движковый
+    // RpSkinAtomicSetHAnimHierarchy (0x784CD8) на каждом атомике клона.
+    //
+    // В эталоне этого нет. Движковый CPed::SetModelIndex уже подменил клон
+    // через CPedModelInfo::CreateInstance, а тот сам выставляет иерархию на
+    // атомик при создании инстанса — повторять за ним нечего и нечем.
+    //
+    // Замер PEDPROBE (12.09.2026) показывал, что указатель иерархии у клона и у
+    // живого педа одинаков, и это верно — но одинаковый указатель не значит, что
+    // звать сеттер повторно безопасно. RpSkinAtomicSetHAnimHierarchy пишет по
+    // смещению скин-плагина атомика; вызов поверх уже собранного инстанса меняет
+    // состояние, которое скиннинг читает в кадре. Убрано по правилу проекта:
+    // нет в эталоне — нет у нас.
+
+    RwMatrix mat = pPed->m_pPed->GetMatrix().ToRwMatrix();
+
+    CVector axis { 1.0f, 0.0f, 0.0f };
+    if (vecRot->x != 0.0f && vecRot->x >= -360.0f && vecRot->x <= 360.0f)
+    {
+        RwMatrixRotate(&mat, &axis, vecRot->x);
+    }
+    axis.Set( 0.0f, 1.0f, 0.0f );
+    if (vecRot->y != 0.0f && vecRot->y >= -360.0f && vecRot->y <= 360.0f)
+    {
+        RwMatrixRotate(&mat, &axis, vecRot->y);
+    }
+    axis.Set( 0.0f, 0.0f, 1.0f );
+    if (vecRot->z != 0.0f && vecRot->z >= -360.0f && vecRot->z <= 360.0f)
+    {
+        RwMatrixRotate(&mat, &axis, vecRot->z);
+    }
+
+    pPed->m_pPed->SetMatrix((CMatrix&)mat);
+
+    m_camera->frameBuffer = raster;
+    CVisibilityPlugins::SetRenderWareCamera(m_camera);
+
+    // Порядок байт цвета — как в CreateObjectSnapShot: младший байт = red,
+    // старший = alpha (проверено по эталону screen11.png).
+    RwRGBA clearColor;
+    clearColor.red = dwColor & 0xFF;
+    clearColor.green = (dwColor >> 8) & 0xFF;
+    clearColor.blue = (dwColor >> 16) & 0xFF;
+    clearColor.alpha = (dwColor >> 24) & 0xFF;
+
+    // Окно камеры не трогаем: бокс ТД задаёт сервер, и растяжение квадратного
+    // растра по его сторонам — это и есть поведение 0.3.7 и эталона. Педа это
+    // касается в первую очередь: слоёв одежды у него больше всего.
+    // КОРЕНЬ РВАНОЙ ИКОНКИ ПЕДА (b131). Здесь стояло захардкоженное
+    // RwCameraSetNearClipPlane(m_camera, 0.01f) — и это ЕДИНСТВЕННЫЙ путь
+    // снимка, который не привязывает near к дистанции до модели:
+    //   * CreateObjectSnapShot  — SetNearForDistance(camera, |fCamDistance|)  (стр. 780)
+    //   * CreateVehicleSnapShot — SetNearForDistance(camera, |posY|)          (стр. 1836)
+    //   * CreatePedSnapShot     — 0.01, всегда                     ← было здесь
+    // Совпадение ровно с наблюдаемым: иконки предметов и машин ЧИСТЫЕ, рвётся
+    // только пед.
+    //
+    // Почему это решает. Шаг квантования буфера глубины по глазу:
+    //     Δz = (f − n) · d² / ( f · n · (2^B − 1) )
+    // Наш буфер — 16 бит (замер [PEDZ]: zBuffer depth=16), f = 300, d = 2.26:
+    //     n = 0.01  → Δz = 299.99 · 5.11 / (300 · 0.01  · 65535) = 7.8  мм
+    //     n = 0.675 → Δz = 299.33 · 5.11 / (300 · 0.675 · 65535) = 0.115 мм
+    // Точность растёт как 1/n — ровно в 67 раз. Слои одежды педа (полы жилета,
+    // рубашка под курткой, тело под рубашкой) стоят друг от друга на 1–3 мм,
+    // то есть при 7.8 мм они ФИЗИЧЕСКИ не могут не пробивать друг друга.
+    // У предмета и машины наложенных поверхностей в миллиметрах нет вовсе —
+    // вот почему им те же 0.01 ничего не стоят.
+    //
+    // Прежнее обоснование снятия (b120) опиралось ТОЛЬКО на чужие клиенты:
+    // «у них тоже 0.01, а картинка чистая». Этот довод отброшен по требованию
+    // заказчика — сравниваем только наш клиент с нашим же. На своих числах
+    // картина обратная: 0.01 в 67 раз ХУЖЕ, и стоит он только на пути педа.
+    // Заодно снимается странность блока замеров: снятие rpGEOMETRYLIGHT уводило
+    // меш в сплошной чёрный, и это читалось как «дефект освещения». Нет —
+    // пробивающая чужая поверхность освещена иначе, отсюда и «тёмные клинья».
+    //
+    // Безопасность отсечения: камера стоит в 2.25 от клона, ближайшая точка
+    // меша — примерно на 0.55 дистанции (см. SetNearForDistance выше), то есть
+    // ~1.24 при near = 0.675. Запас более чем двукратный. При любом fZoom
+    // SetNearForDistance берёт 30% дистанции, поэтому пропорция сохраняется:
+    // у эталонного 0.01 запаса не было вообще, у нас он есть.
+    SetNearForDistance(m_camera, posY < 0.0f ? -posY : posY);
+
+    // ЗАМЕР b112 (см. kPedZoomTest) — сужение окна ровно на время этого кадра.
+    // Место принципиально: до RwCameraBeginUpdate, потому что проекция строится
+    // из viewWindow именно там. В первой сборке b112 блок стоял после BeginUpdate
+    // и не мог ничего изменить — сборка была отброшена, не запускаясь.
+    if (kPedZoomTest)
+    {
+        RwV2d viewZoom;
+        viewZoom.x = kPedViewWindow.x * 0.5f;
+        viewZoom.y = kPedViewWindow.y * 0.5f;
+        RwCameraSetViewWindow(m_camera, &viewZoom);
+        Log("[ZOOM] view %.3f,%.3f -> %.3f,%.3f", kPedViewWindow.x, kPedViewWindow.y, viewZoom.x, viewZoom.y);
+    }
+
+    // Канарейка с красным фоном (b77) отработала: иконка в инвентаре стала
+    // красной, значит кадр рисует именно этот код. Снята, чтобы цвета были
+    // настоящие — серверными, как их отдаёт текстдрав.
+    // ЗАМЕР 12.09.2026 (b86, порядок очистки камеры) — ОТРАБОТАЛ, ГИПОТЕЗА СНЯТА.
+    // Переносили RwCameraClear ПОД RwCameraBeginUpdate: думали, что до BeginUpdate
+    // цель ещё не привязана и Z-буфер остаётся с мусором прошлых кадров, отсюда
+    // часть треугольников не проходит тест глубины. Иконка не изменилась.
+    // Решающий контрдовод нашёлся в том же инвентаре: ИКОНКА ПРЕДМЕТА (снимок
+    // объекта) рисуется тем же кодом, той же камерой, тем же Z-буфером и с той же
+    // очисткой ДО BeginUpdate — и она идеально чистая (tools/chk_item.png).
+    // Значит порядок очистки ни при чём. Оставляем как в эталоне 0.3.7.
+    RwCameraClear(m_camera, &clearColor, rwCAMERACLEARZ | rwCAMERACLEARIMAGE);
+
+    if (!RwCameraBeginUpdate(m_camera)) {
+        Log("Failed to begin camera update for ped");
+        if (bufferTexture) RwTextureDestroy(bufferTexture);
+        delete pPed;
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // ЛАМПА СНИМКА — КАК В ЭТАЛОНЕ (b95).
+    //
+    // Оба эталонных клиента ставят её ВСЕГДА, включая путь педа:
+    //   * blackrussia_src snapshothelper.cpp:113 — RpWorldAddLight внутри
+    //     RwCameraBeginUpdate, до DefinedState и до отрисовки;
+    //   * декомпилированный клиент (tools/ref_client_decompiled.c,
+    //     CRenderTarget::Begin, строка 39472) — RpWorldAddLight(m_pLight)
+    //     безусловно, а развилка там только в DefinedState()/DefinedState2d().
+    // Мы убрали лампу из пути педа в b91 по замеру b90 — но тот замер менял
+    // ДВЕ переменные сразу (лампу И то, какой клэмп рисуется), поэтому вывод
+    // был неверным. Возвращаем: у предметов и машин она и не пропадала.
+    if (kPedSnapshotLamp) { if (RpWorld* pWorld = GetEngineWorld()) RpWorldAddLight(pWorld, m_light); }
+
+    // ЗАМЕР b118 — ПРЯМОЙ ОПРОС FBO: есть ли у него буфер глубины.
+    //
+    // Складываем ВСЕ замеры по глубине вместе: разрядность z-растра (b114),
+    // ZTEST+ZWRITE в ноль (b116), лампа (b115), состояния (b117) — каждый дал
+    // РОВНО ноль изменений на модели. Это согласуется только с одной причиной:
+    // глубины в нашем FBO нет вообще. Тогда тест глубины пропускает все
+    // фрагменты, запись никуда не пишется, разрядность не важна, и исход
+    // решает порядок отрисовки — то есть ровно то, что видно на _ico_b112.png:
+    // слои одежды проступают друг сквозь друга целыми гранями меша.
+    //
+    // ЗАМЕР b118 СНЯТ (b119) — и это не «не сработало», а «спрашивали не у того».
+    // Опрос FBO через glGetIntegerv/glCheckFramebufferStatus вернул ровно те
+    // значения, которыми его инициализировали (-1), а статус 0x0. Причина
+    // разобрана у DumpFrameGL выше: у движка свой слой GL (emu_gl*), и системный
+    // libGLESv2 из нашего .so не отвечает. Замер, который не может ничего
+    // измерить, в сборке не остаётся.
+    // Сама версия «глубины нет» этим НЕ опровергнута и НЕ подтверждена — она
+    // просто не проверена. Проверять её теперь надо через emu_glReadPixels:
+    // если в сыром кадре клинья есть, дело в отрисовке; если кадр чистый, дело
+    // в показе, и вся линия с глубиной закрывается разом.
+
+    // ОПЫТ СО СВЕТОМ В ПУТИ ПЕДА — ЗАКРЫТ, НЕ ПОВТОРЯТЬ (b101).
+    //
+    // b100 снял ambient-лампу из пути педа: кадр вышел пиксель-в-пиксель как
+    // b97 (tools/i9_b97_vs_b100.png). То есть наша ambient-лампа на педа не
+    // влияет вообще — и это ожидаемо: rwLIGHTAMBIENT работает только через
+    // ambient-слагаемое материала, а у педа ambient чёрный (b78: без
+    // динамического света меш уходит в сплошной чёрный).
+    //
+    // Попытка b101 добавить сюда ВТОРУЮ, направленную лампу, УРОНИЛА ДВИЖОК.
+    // Причина не в типе лампы (rpLIGHTDIRECTIONAL=1, RW/rpworld.h:520 — верно),
+    // а в том, что лампа добавлялась в мир КАЖДЫЙ снимок и ни разу не
+    // снималась: RpWorldAddLight вставляет лампу в связный список мира, повторная
+    // вставка того же указателя зацикливает список, и обход мира падает.
+    // Урок общий: любой RpWorldAddLight обязан иметь парный RpWorldRemoveLight
+    // в том же вызове — ровно так сделано для m_light ниже (см. блок снятия
+    // после RwCameraEndUpdate).
+    //
+    // Отдельно: правдоподобность «дело в освещении» убило сравнение голов с
+    // эталоном screen11.png (tools/_heads.png) — у эталона чистое лицо, у нас
+    // та же текстура порвана на смещённые горизонтальные полосы. Освещение так
+    // не делает; это текстура/UV.
+
+    // Настройка сцены — ОДНИМ вызовом, как в эталоне (b95).
+    //
+    // Ни blackrussia, ни декомпилированный клиент не ставят в пути педа ни
+    // одного RwRenderStateSet: весь набор даёт DefinedState() — SHADEMODE
+    // GOURAUD, ALPHATESTFUNCTIONREF 2, VERTEXALPHAENABLE FALSE, ZTEST/ZWRITE
+    // TRUE, CULLMODE CULLNONE (util.cpp:2966). До b95 мы ставили здесь шесть
+    // состояний, а после — ещё четыре; замер [GLSTATE] показал, что они либо
+    // перекрывались этим вызовом, либо вообще не приживались (filter читается
+    // обратно как 1). Убраны, чтобы путь совпадал с эталоном строка в строку.
+    // ЗАМЕР b108 — ОТРАБОТАЛ, ВЕРСИЯ МЕРТВА (альфа-тест).
+    // Ставили ALPHATESTFUNCTION=ALWAYS вместо GREATER с порогом 2 — ждали, что
+    // уйдут острые клинья чужого слоя внутри жилета, если их выбивает отсечение
+    // по альфе. Кадр вышел ИДЕНТИЧНЫМ b104: max diff = 1, mean = 0.0098,
+    // различий 488 пикселей из 19200 и все на единицу — это шум дизеринга.
+    // Версия снята, код возвращён к DefinedState().
+    //
+    // НО ЭТОТ ЖЕ ЗАМЕР ДАЛ ГЛАВНУЮ ЗАЦЕПКУ. Сложился список правок, которые
+    // НЕ ДАЛИ НИЧЕГО: отсев задних граней (b86), блок текстурных состояний
+    // (b95), альфа-тест (b108). И список правок, которые дали эффект сразу:
+    // трансформ, анимация, скелет (b93/b97/b103). Разделение ровное — оно
+    // проходит по RwRenderStateSet: ПРАВКИ СОСТОЯНИЙ НЕ ДОХОДЯТ ДО ОТРИСОВКИ.
+    // Плюс косвенное: прежний замер [GLSTATE] читал фильтр обратно как 1, то
+    // есть NEAREST, хотя ставили LINEAR=2 (immedi.h: фильтр NEAREST=1,
+    // LINEAR=2) — состояние не приживалось.
+    //
+    // Отсюда зацепка: DefinedState() в util.cpp:2966 — НАША переписанная копия
+    // движковой функции, и она целиком построена на RwRenderStateSet. Эталонные
+    // клиенты зовут ДВИЖКОВУЮ DefinedState (у нас она по g_libGTASA + 0x5FF3C0,
+    // дизасм сверен: 16 вызовов, состояния 2/5/6/8/7/9/12/10/11/13/14/15/16/20/29/30).
+    // Если наша копия не дотягивает хотя бы одним состоянием — рвётся ровно тут.
+    // Зовём движковую напрямую, как эталон.
+    // ПЕРЕНОС ИЗ РАБОЧЕГО КЛИЕНТА (12.09.2026, b117).
+    //
+    // Отличие найдено сверкой с blackrussia_src (Jni source/jni/game/
+    // snapshothelper.cpp:100-127) — это клиент, который делает ровно тот же
+    // снапшот педа на том же движке и получает ЧИСТУЮ картинку. У него перед
+    // DefinedState стоит шесть состояний, и первое из них — SHADEMODE:
+    //
+    //     RwRenderStateSet(rwRENDERSTATESHADEMODE, rwSHADEMODENASHADEMODE);
+    //
+    // У нас в педовом пути SHADEMODE не ставился НИ РАЗУ (в объектном он есть,
+    // строка 709, и объекты выглядят нормально), поэтому оставался дефолт
+    // GOURAUD — лог [ST] это и показывал: SHADE=2.
+    //
+    // Почему это даёт именно треугольники. GOURAUD в RenderWare применяет
+    // динамическое освещение, то есть цвет пикселя = цвет вершины x свет по
+    // нормали. У педа цвет вершин уже запечён, а нормали после скиннинга
+    // разъезжаются по граням — каждая грань ловит свет по-своему: те, что
+    // смотрят на источник, выбиваются в белый (белые клинья на груди и
+    // «мозаика» на джинсах), остальные остаются тёмными. Границы ровно по
+    // рёбрам меша — то, что видно на _ico_b112.png. NASHADEMODE освещение не
+    // применяет и берёт запечённый цвет вершины как есть.
+    //
+    // Порядок как у blackrussia: состояния ДО DefinedState. Что DefinedState
+    // его не перебивает — доказательство от противного: иначе рабочий клиент
+    // был бы сломан тем же самым.
+    static const bool kPedUseEngineDefinedState = true;
+    if (kPedUseEngineDefinedState) {
+        ((void (*)())(g_libGTASA + 0x5FF3C0))();
+    } else {
+        DefinedState();
+    }
+
+    // b134 — СОСТОЯНИЯ ПЕРЕЕХАЛИ ПОД DEFINEDSTATE. Это и есть корень линии.
+    //
+    // Дизасм движкового DefinedState (g_libGTASA + 0x5FF3C0) по инструкциям:
+    //   5ff3f8  mov w0,#7   ; rwRENDERSTATESHADEMODE
+    //   5ff3fc  mov w1,#2   ; rwSHADEMODEGOURAUD
+    //   5ff400  bl  RwRenderStateSet
+    //   ...далее 2/1 5/1 6/1 8/1 9/2 12/0 10/5 11/6 13/14/15/16/1 20/1 29/5 30/2
+    //
+    // То есть SHADEMODE ставится в GOURAUD — и ставится ПОСЛЕ наших шести
+    // состояний, потому что мы звали DefinedState последним. Он их все и
+    // перебивал.
+    //
+    // Отсюда разом объясняется вся история: b86 (отсев), b95 (текстурные
+    // состояния), b108 (альфа-тест), b116 (ZTEST/ZWRITE в ноль), b117
+    // (NASHADEMODE) — все пять ставили состояние ДО DefinedState, все пять
+    // вернулись с «ноль изменений». Это была не мистика «правки не доходят
+    // до отрисовки», а один вызов, стоявший не в том месте.
+    //
+    // Отдельно: b117 был прав по существу — GOURAUD применяет освещение по
+    // нормали, а у скиннед-меша нормали после скиннинга разъезжаются по
+    // граням, и каждая грань ловит свет по-своему. Потому у статичного
+    // предмета (нормали не скиннятся) чисто, а у педа клинья. Но его правку
+    // ставили до DefinedState — то есть она не работала ни разу.
+    //
+    // Ставим ПОСЛЕ. Значения остальных состояний с движковыми совпадают,
+    // новая здесь по существу одна — SHADEMODE.
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATESHADEMODE, (void*)rwSHADEMODENASHADEMODE);
+    RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, (void*)0);
+    RwRenderStateSet(rwRENDERSTATECULLMODE, (void*)rwCULLMODENACULLMODE);
+    RwRenderStateSet(rwRENDERSTATEFOGENABLE, (void*)FALSE);
+
+    // СНЯТО 12.09.2026 (b95): блок принудительных текстурных состояний (b90)
+    // убран целиком. Он ставился после DefinedState() и потому ПЕРЕКРЫВАЛ его
+    // — то есть уводил путь от эталонного. Замер [GLSTATE] тогда же показал,
+    // что смысла в нём не было: TEXTUREFILTER не приживается вовсе (читается
+    // обратно как 1), SHADEMODE и так GOURAUD, ZTEST/ZWRITE/CULL — уже
+    // движковые. Заодно снят и LogRenderStates("after-defined").
+
+    // ЗАМЕР 12.09.2026 (b86, отсев задних граней) — ОТРАБОТАЛ, ГИПОТЕЗА СНЯТА.
+    // Ставили rwCULLMODECULLBACK сразу после DefinedState(): ждали, что уйдут
+    // бледные клинья на груди и белые полосы по внешним рёбрам джинсов (передняя
+    // и задняя стороны поверхности ложатся в одну точку буфера глубины). Иконка
+    // не изменилась НИ НА ПИКСЕЛЬ: торс 0.0370 против 0.0392, ноги 0.0565 против
+    // 0.0483 — в пределах разброса между прогонами. Значит задние грани ни при
+    // чём, и CULLNONE можно оставить движковым, как в эталоне 0.3.7.
+
+    pPed->m_pPed->Add();
+
+    if (pPed->m_pPed->m_pRwClump) {
+        RpClump* pClump = pPed->m_pPed->m_pRwClump;
+
+        // АНИМАЦИЯ — РОВНО КАК В ЭТАЛОНЕ (b94).
+        //
+        // Эталон (blackrussia_src .../snapshothelper.cpp:128) зовёт здесь
+        // pPed->ClumpUpdateAnimations(100.0f, 1), и это НЕ пустышка: их
+        // CPlayerPed::ClumpUpdateAnimations (playerped.cpp:1492) вызывает
+        // движковую RpAnimBlendClumpUpdateAnimations. У нас этот метод был
+        // заглушкой — тело закомментировано, — поэтому вызов не делал ничего,
+        // и позу в иконке мы собирали руками: сначала раскладывали ключи сырым
+        // RpAnimBlendClumpUpdateAnimations с шагом 0.0f (нулевой шаг ничего не
+        // двигает), потом отдельно компоновали скелет через UpdateRpHAnim.
+        // Фактически рисовалась поза покоя из DFF, а она у этой модели
+        // невалидна: замер b84 дал расплющенный меш 1632 пикселя против 7790
+        // у позы из анимации, а прогон b93 без композиции — лепёшку (все 32
+        // узла иерархии в одной точке, см. [SKEL]).
+        //
+        // Теперь метод рабочий, и эта же строка даёт то же, что у эталона:
+        // клип раскладывается по костям скелета, то есть по RwFrame'ам иерархии.
+        //
+        // ИСПРАВЛЕНО 12.09.2026 (b97): здесь стояло «та же функция в конце
+        // собирает мировые матрицы костей, поэтому отдельная композиция после
+        // неё не нужна и вредна». Первая половина ЛОЖНА (разбор — в блоке ниже),
+        // а вторая была выводом из ложной первой. Композиция нужна, и она ниже.
+        // ОПЫТ b103: АНИМАЦИЮ НЕ ОБНОВЛЯЕМ, КАК ЭТАЛОН. ВЫКЛЮЧАЕМО ФЛАГОМ.
+        //
+        // К эталону. blackrussia (snapshothelper.cpp:128) строку
+        // pPed->ClumpUpdateAnimations(100.0f, 1) ЗОВЁТ — но у них
+        // CPlayerPed::ClumpUpdateAnimations (playerped.cpp:1492) в теле имеет
+        // вызов движковой RpAnimBlendClumpUpdateAnimations, а у НАШЕГО клиента
+        // тот же метод — заглушка с закомментированным телом (playerped.cpp:1130).
+        // То есть в НАШЕМ оригинале эта строка не делала ничего, и пед в иконке
+        // стоял в позе покоя DFF. В b94 заглушку починили, строка стала рабочей,
+        // и пед в иконке начал АНИМИРОВАТЬСЯ.
+        //
+        // Что это меняет для картинки. Скин-меш деформируется скелетом: кости
+        // повёрнуты относительно позы покоя, и текстура на коже растягивается
+        // локально. Прямая улика — сравнение с эталоном того же сервера
+        // (tools/_heads.png): у эталона на голове ЧИСТОЕ лицо, у нас та же
+        // текстура порвана на смещённые полосы. Освещение так не делает (опыт
+        // b100/b101 закрыт), геометрия и посадка совпадают с эталоном по
+        // замерам (ширины по строкам 22/77/92/101/65/59 против 25/75/88/102/65/62) —
+        // значит разница ровно в деформации меша анимацией.
+        // И это же объясняет tools/i10_world_ped_closeup.png: у ЖИВОГО педа в
+        // мире джинсы несут ровно те же светлые полосы — он тоже анимирован.
+        //
+        // РЕЗУЛЬТАТ ОПЫТА b103 (отчёт игрока: «или наоборот расплющился вот этот
+        // вариант») — ВТОРАЯ ВЕТКА. Поза покоя из DFF у этой модели невалидна:
+        // без обновления анимации пед в иконке расплющивается. Это подтверждает
+        // и прежний замер b84 (поза покоя дала 1632 пикселя против 7790 у позы
+        // из анимации). ЗНАЧИТ ОБНОВЛЕНИЕ АНИМАЦИИ ОБЯЗАТЕЛЬНО, и версия
+        // «в иконке виновата анимация, а эталон рисует позу покоя» МЕРТВА.
+        //
+        // Композиция (UpdateRpHAnim ниже) обязательна в ЛЮБОМ случае: без неё
+        // массив матриц остаётся несобранным и меш схлопывается в точку (замер
+        // b93: все 32 узла иерархии в одной точке).
+        //
+        // ================= ЭТАЛОН НЕ ЗОВЁТ НИ ТОГО, НИ ДРУГОГО (b122) =========
+        //
+        // Прямая улика, которой не хватало всё это время. У samp.unity на телефоне
+        // снят их собственный инвентарь на ЭТОМ ЖЕ сервере (tools/unity_inv.png):
+        // иконка ЧИСТАЯ — лицо целое, жилет расстёгнут, джинсы без клиньев,
+        // пропорции верные, яркость нормальная. Значит эталонная последовательность
+        // рисует правильно, и вопрос был только в том, чем она отличается от нашей.
+        //
+        // Отличается она РОВНО ЭТИМ МЕСТОМ. Заголовок snapshothelper.h у нас и у
+        // базового проекта kuzia15 БАЙТ В БАЙТ ОДИН (проверено diff), то есть
+        // класс тот же самый, и в базовом CreatePedSnapShot (128 строк) есть
+        // строка pPed->ClumpUpdateAnimations(100.0f, 1) — но её ТЕЛО в базовом
+        // playerped.cpp:1101 закомментировано целиком («unuse 32bit code but can
+        // later be use»). То есть в эталоне этот вызов — ПУСТЫШКА, анимация не
+        // раскладывается вообще, и UpdateRpHAnim в базовом снапшоте педа не
+        // зовётся НИ РАЗУ (grep по всему cpp базового проекта: UpdateRpHAnim есть
+        // только в Entity/CEntityGTA.cpp:118 и в playerped.cpp:2157/2330).
+        //
+        // Что происходит у эталона: CPed::SetModelIndex последней строкой зовёт
+        // CEntity::UpdateRpHAnim и собирает матрицы костей ИЗ ПОЗЫ ПОКОЯ DFF —
+        // ровно то состояние, которое наш же блок выше (строки 881-924) описывает
+        // как «матрицы стоят в позе покоя из DFF — трогать их не нужно». Больше
+        // их никто не пересобирает, и меш рисуется по ним. Картинка чистая.
+        //
+        // Что происходит у нас: b94 починил заглушку, строка стала рабочей, и
+        // RpAnimBlendClumpUpdateAnimations разложила по фреймам иерархии... нечего.
+        // У свежего клона НЕТ ни одной анимационной ассоциации (мы её не создаём
+        // и не подключаем), поэтому раскладывать нечего, а локальные матрицы
+        // фреймов остаются в том виде, какой даёт этот путь — и композиция ниже
+        // собирает из них позу. Замер b93 это и поймал: все 32 узла иерархии
+        // сошлись в ОДНУ точку. Именно отсюда «расплющенный» меш b84 (1632
+        // пикселя против 7790), сжатый торс, разорванное лицо и вдвое тёмная
+        // иконка b96 (нормали идут тем же массивом матриц) — это всё ОДИН дефект,
+        // а не пять.
+        //
+        // Вывод: возвращаемся к эталону. Оба вызова — раскладка анимации и
+        // композиция — выключены одним флагом, и вместе с ними уходит вся линия
+        // «поза в иконке». Флаг оставлен не как «опция», а как развилка двух
+        // ЦЕЛОСТНЫХ конфигураций: true = наша прежняя (анимация + композиция),
+        // false = базовый проект и samp.unity (только поза покоя из DFF).
+        // ЭТАЛОН, ДОСЛОВНО (b123). База зовёт именно так — напрямую, через
+        // движковую RpAnimBlendClumpUpdateAnimations, а не через нашу заглушку
+        // CPlayerPed::ClumpUpdateAnimations. Разбор b122 в кадре: без этого
+        // вызова меш СХЛОПЫВАЕТСЯ В ТОЧКУ (b122_shot.png — кучка обломков),
+        // потому что CPed::SetModelIndex собирает матрицы из позы покоя DFF,
+        // и эта раскладка нужна даже свежему клону без анимационных ассоциаций.
+        // UpdateRpHAnim по-прежнему НЕ зовём — его нет ни в базе, ни у samp.unity.
+        RpAnimBlendClumpUpdateAnimations(pPed->m_pPed->m_pRwClump, 100.0f, 1);
+        if (!g_bSkelLogged) LogSkelSpread("clone-after-anim", pClump);
+
+        // КОМПОЗИЦИЯ СКЕЛЕТА — ОБЯЗАТЕЛЬНА, И ОНА ВОЗВРАЩЕНА (b97).
+        //
+        // В b93/b94 этот вызов был снят с обоснованием «композиция уже входит в
+        // RpAnimBlendClumpUpdateAnimations, второй раз её звать нельзя». ОБОСНОВАНИЕ
+        // ЛОЖНОЕ, и оно проверено по декомпиляции трижды:
+        //   * тело RpAnimBlendClumpUpdateAnimations (dump5.txt) — вызова
+        //     RpHAnimHierarchyUpdateMatrices в нём НЕТ;
+        //   * все четыре колбэка CAnimBlendClumpData::ForAllFrames, которые она
+        //     выбирает (FUN_00470e08 / FUN_004712d0 / FUN_0047043c / FUN_004708b8,
+        //     dump7.txt) — раскладывают ключи по фреймам, но матрицы НЕ собирают;
+        //   * CRenderer::RenderOneNonRoad (dump8.txt) — тоже не собирает.
+        // Кто собирает: CEntity::UpdateRpHAnim (0x58BFF4) — это единственный
+        // вызов RpHAnimHierarchyUpdateMatrices на весь движок:
+        //     GetFirstAtomic(clump) -> RpSkinGeometryGetSkin(...)
+        //     -> RpHAnimHierarchyUpdateMatrices(GetAnimHierarchyFromSkinClump(clump))
+        // и он же вызывается последней строкой CPed::SetModelIndex.
+        //
+        // Отсюда механизм дефекта. Строка выше раскладывает анимацию по
+        // RwFrame'ам, но массив матриц костей в иерархии остаётся таким, каким
+        // его собрал CPed::SetModelIndex, — то есть собранным ДО раскладки, из
+        // позы покоя DFF. Скин-меш рисуется по ЭТОМУ массиву, поэтому и выходит
+        // расплющенным: замер b84 дал 1632 пикселя против 7790 у позы из
+        // анимации. Живой пед в мире целый потому, что движок зовёт эту
+        // композицию ему каждый кадр, а свежему клону — ни разу.
+        //
+        // Нормали скин-меша преобразуются тем же массивом, поэтому вдвое более
+        // тёмная иконка (макс 134 против 252 в мире, замер b96) — ожидаемое
+        // следствие того же самого, а не отдельный дефект.
+        // ОТКЛЮЧЕНО ФЛАГОМ (b122). Разбор — в блоке «ЭТАЛОН НЕ ЗОВЁТ НИ ТОГО,
+        // НИ ДРУГОГО» выше. Коротко: базовый проект и samp.unity этой строки не
+        // имеют вовсе, и у них иконка чистая. Зовём её только в паре с раскладкой
+        // анимации — по отдельности ни одна из половин смысла не имеет:
+        // без раскладки композиция собирает матрицы из того, что осталось после
+        // RpAnimBlendClumpUpdateAnimations, а после неё там пусто.
+        // ЭТАЛОН: этой строки нет НИ В БАЗЕ, НИ У samp.unity — снята окончательно (b123).
+        if (!g_bSkelLogged) LogSkelSpread("clone-after-compose", pClump);
+
+        // ЗАМЕР 12.09.2026 ([SKEL], матрицы скелета клона против живого педа) —
+        // ОТРАБОТАЛ, код снят. ВАЖНО: этот дамп ВВОДИЛ В ЗАБЛУЖДЕНИЕ. Он печатал
+        // RpHAnimHierarchyGetMatrixArray, а этот массив остаётся собранным в
+        // корне даже тогда, когда меш рисуется в правильной позе, — то есть по
+        // нему нельзя судить о позе. Ориентироваться на него больше не нужно;
+        // достоверный признак позы — сам кадр (tools/h1_icon.png после b94).
+
+        // Канарейка с отсевом лицевых граней (b77) НЕ сработала: при
+        // rwCULLMODECULLFRONT прямо перед отрисовкой меш остался целым. Значит
+        // rwRENDERSTATECULLMODE перебивается на уровне конвейера материала, и
+        // вся линия «отсев граней» закрыта окончательно — и b75, и b76 были
+        // мертвы по одной и той же причине. Канарейка снята.
+
+        // ЗАМЕР 12.09.2026 ([PEDGEO], состав геометрии и материалов клона против
+        // живого педа той же модели) — ОТРАБОТАЛ, код снят. Результат: у клона и
+        // у мира один и тот же указатель геометрии, одна текстура (BMOTR1), один
+        // цвет материала (0xffffffff) и один колбэк (RenderPedCB). То есть по
+        // геометрии и материалам клон от мира не отличается ничем — искать
+        // разницу в них больше не нужно.
+
+        // ЗАМЕР 12.09.2026 (канарейка освещения, b78): снятие rpGEOMETRYLIGHT
+        // (0x20) с геометрии клона увело меш в СПЛОШНОЙ ЧЁРНЫЙ. Это значит:
+        //  1) флаг доезжает до отрисовки и меш считается освещённым по нормалям,
+        //     то есть динамический свет — единственный источник его окраски
+        //     (prelit-буфер при этом чёрный, поэтому и получился чёрный пед);
+        //  2) «осколки» на торсе — артефакт ОСВЕЩЕНИЯ, а не текстуры: цвет
+        //     вершин берётся из dot(N, L), и там, где нормаль неверна, вершина
+        //     выпадает из общего тона резкими треугольниками.
+        // Отсюда следующая цель — нормали скина. Их считает тот скелет, на
+        // который подвешен скин-атомик, поэтому замеряем иерархию КАЖДОГО
+        // атомика у клона и у живого педа: если движок раздаёт атомикам разные
+        // иерархии, а мы всем прописали одну (PedSetHierarchyCB), то часть меша
+        // освещается чужим скелетом. Канарейка снята.
+
+        // Канарейка b82 (перенос клумпа живого педа в кадр клона) снята: она не
+        // могла сработать в принципе, и пустой портрет в прогоне b82 это
+        // подтвердил. У скин-атомика вершины двигают не матрицы фрейма, а
+        // матрицы костей, а их собирает композиция RpHAnimHierarchyUpdateMatrices,
+        // которая ЗАПЕКАЕТ LTM кадра-родителя в мировые координаты — это прямо
+        // видно по [SKEL]: у клона узел n[0] стоит ровно в точке клона
+        // (0.000,-2.250,50.017), а у живого педа — в его мировых (1152,-1768).
+        // Сдвиг фрейма без пересборки иерархии оставляет матрицы костей на
+        // старом месте, поэтому живой пед так и остался в 1770 юнитах и был
+        // отсечён дальностью 300.
+        //
+        // Чтобы перенести живого педа честно, надо после сдвига фрейма звать
+        // wp->m_pPed->UpdateRpHAnim() и потом восстанавливать её же. Это
+        // отдельный замер — вернёмся к нему, если понадобится развилка
+        // «клон против камеры».
+        // Прогон b84 закрыл версию с точностью глубины: движок отдаёт 16 бит
+        // даже когда просишь 32 ([PEDZ] zBuffer depth=16), а при near=0.675 и
+        // дистанции 2.25 шаг глубины выходит 0.03-0.24 мм против 1-3 мм между
+        // слоями одежды — запаса хватает, z-конфликта тут быть не может.
+        //
+        // СНЯТО 12.09.2026 (b93): замер b88 (копирование собранных мировых матриц
+        // живого педа в иерархию клона) отработал и дал ответ — иконка осталась
+        // РВАНОЙ. Значит дело не в значениях позы, а в том, ОТКУДА она берётся.
+        //
+        // СНЯТО 12.09.2026 (b97): и сам вызов PedResetRenderFrame. Он обнулял
+        // atomic->renderFrame у всех атомиков клона и был нужен ТОЛЬКО потому,
+        // что клон рисовался голым RpClumpRender, который пропускает атомик с уже
+        // проставленным счётчиком кадра (замер b80). С b92 клон рисуется
+        // движковым RenderEntity(), а тот к этому счётчику не обращается — значит
+        // обнуление стало мёртвым кодом и заодно единственным местом, где мы
+        // писали в поле атомика, смещение которого не сверяли с движком.
+        // Ни blackrussia, ни декомпилированный клиент этого не делают.
+
+        // ИСПРАВЛЕНО 12.09.2026 (b97): «ПРОВЕРЕНО (b96): ИКОНКА ВЕРНА» — НЕВЕРНО.
+        //
+        // Прогон b96 утверждал, что белые фигуры на груди — это белая футболка
+        // под расстёгнутым жилетом, тёмное на лице — борода, а «рваность» была
+        // только в позе. Прямое сравнение с тем же персонажем в мире
+        // (tools/i2_vs_icon.png, слева мир, справа иконка) это опровергает: в
+        // мире футболка — широкая ровная полоса, на иконке торс сжат в короткий
+        // комок с острыми белыми клиньями, а пропорции фигуры перекошены. Это
+        // расплющенная поза покоя, а не текстура и не борода.
+        //
+        // Что из b96 остаётся верным (отрицательные результаты, не проверять
+        // заново):
+        //   * колбэк атомика — штатный RenderPedCB, НЕ RenderPlayerCB: адрес из
+        //     лога cb=0x7e12463440 минус 0x605440 даёт выровненную по странице
+        //     базу 0x7E11E5E000, а минус 0x6053F8 — не даёт. Подмены текстуры
+        //     одеждой игрока (RenderPlayerCB -> CPlayers+0x1c8) нет;
+        //   * лампа снимка — RpLightCreate(2) = rwLIGHTAMBIENT, направленного
+        //     блика дать не может;
+        //   * база образа libGame.so в Ghidra — 0x00100000, поэтому адрес в
+        //     базе = адрес из llvm-nm + 0x100000 (иначе «функция не найдена»).
+
+        // ИСПРАВЛЕНО 12.09.2026 (b95): ЛАМПА НЕ ПРИ ЧЁМ — ОНА ВЕРНУЛАСЬ.
+        //
+        // История этого вывода, чтобы не ходить по кругу. Замер b90 (кадры
+        // tools/na.png, tools/nb.png) рисовал в одной иконке ДВЕ фигуры: слева
+        // клон с нашей лампой, справа живой пед без неё. Левый вышел сплошным
+        // чёрным силуэтом, правый — идеальным. Из этого был сделан вывод
+        // «лампа губит педа», и в b91 её убрали. Вывод был неверным: тот замер
+        // менял ДВЕ переменные сразу — и лампу, и то, каким путём рисуется
+        // фигура. Чёрным клон был из-за пути отрисовки (RpClumpRender), а не
+        // из-за лампы: это доказал b92, где лампа уже была снята, а клон всё
+        // равно выходил чёрным, пока его не стали рисовать движковым
+        // RenderEntity().
+        //
+        // Оба эталонных клиента лампу в снимке педа ДЕРЖАТ — blackrussia
+        // добавляет RpWorldAddLight до DefinedState, декомпилированный клиент
+        // (tools/ref_client_decompiled.c, CRenderTarget::Begin) добавляет её
+        // безусловно для всех типов. В b95 она возвращена в наш путь тоже.
+        //
+        // Состояния подтверждены числами, а не на глаз ([GLSTATE] снимает их
+        // через RwRenderStateGet, который движок экспортирует):
+        //   enter           persp=1 addr=1 filter=1 shade=2 ztest=1 zwrite=1 cull=1
+        //   after-defined   те же
+        // То есть перед отрисовкой стоит ровно тот набор, что движок оставил
+        // после своей мировой отрисовки; shade=2 — это GOURAUD, светотень
+        // включена. Ни одно состояние от мирового не отличается.
+        // ИСПРАВЛЕНО 12.09.2026 (b92): РИСУЕМ ПЕДА ДВИЖКОВЫМ ПУТЁМ ЭНТИТИ.
+        //
+        // Кадр tools/c1.png закрыл вопрос о лампе: без неё клон ТАК ЖЕ чёрный,
+        // значит лампа была не причиной, а замер b90 шёл с двумя переменными
+        // сразу. Причина в самом вызове отрисовки.
+        //
+        // RpClumpRender — голый RenderWare: он рисует клумп, но НЕ делает того,
+        // что делает движок перед отрисовкой энтити. Клон после RpClumpRender
+        // выходит сплошным чёрным силуэтом, а тот же самый пед, нарисованный тем
+        // же путём рядом (tools/na.png, правая фигура), — идеальным. Разница
+        // ровно одна: живой пед к этому моменту уже нарисован движком в мире, и
+        // его освещение посчитано движковой отрисовкой; клон в мире не рисовался
+        // ни разу, и RpClumpRender берёт его без света. Геометрия педа приходит
+        // БЕЗ prelit (канарейка b78: флаги 0x1000036 без 0x08), цвет вершины
+        // берётся из dot(N, L), поэтому без движковой подготовки он чёрный.
+        //
+        // Машина в этом же файле рисуется через RenderEntity() (util.cpp:3014) —
+        // это CEntity::PreRender + CRenderer::RenderOneNonRoad, то есть ровно та
+        // отрисовка, которой движок рисует энтити в мире; её иконка чистая.
+        // Эталон 0.3.7 зовёт pPed->Render(), что есть тот же движковый рендер
+        // энтити. Приводим путь педа к нему.
+        // TEMP-DIAG SKEL2 (снять после замера): эталонный разлёт скелета.
+        // Живой пед нарисован движком в мире, значит его массив костей собран
+        // правильно — по нему и судим, к какой величине должен прийти клон.
+        if (!g_bSkelLogged)
+        {
+            g_bSkelLogged = true;
+            CPlayerPed* wp = pGame ? pGame->FindPlayerPed() : nullptr;
+            if (wp && wp->m_pPed)
+                LogSkelSpread("world", wp->m_pPed->m_pRwClump);
+            else
+                Log("[SKEL2] world: живого педа нет");
+        }
+
+        // TEMP-DIAG WORLDSIDE (снять после замера): в иконку рисуется ЖИВОЙ пед.
+        //
+        // Зачем. b97 доказал, что массив костей клона совпадает с мировым по
+        // разлёту (1.727 против 1.726), но иконка всё равно с резкими белыми
+        // клиньями и вдвое темнее. Замер b88 до этого копировал в иерархию клона
+        // ГОТОВЫЕ мировые матрицы — иконка осталась рваной. Значит вопрос не в
+        // ЗНАЧЕНИЯХ матриц, а в том, ЧТО именно читает отрисовка. Развести две
+        // оставшиеся версии («виноват клон» / «виновата камера-путь») можно
+        // ровно одним опытом: нарисовать в том же кадре, той же камерой и тем же
+        // вызовом RenderEntity ЖИВОГО педа, перенесённого в матрицу клона.
+        //   * вышел чистым  -> путь и камера ни при чём, виноват клон;
+        //   * вышел таким же рваным -> виноват путь/камера, а не клон.
+        // Пед возвращается на место сразу после отрисовки, до следующего тика
+        // логики, поэтому в мире он не сдвигается.
+        // ВЫКЛЮЧЕНО b100: замер b99 отработал и дал ответ (клон и живой пед через
+        // путь снимка дают одну и ту же рваную картинку), дальше двигать живого
+        // педа незачем. Код оставлен как готовая развилка «клон против мира» —
+        // переключатель вынесен наверх, к kPedZoomTest, ради замера b113.
+
+        // ЗАМЕР b110: состояния ОТРИСОВКИ в момент отрисовки педа.
+        //
+        // Нужен, потому что накопился список нулевых результатов — отсев граней
+        // (b86), блок состояний (b95), альфа-тест (b108), движковая DefinedState
+        // вместо нашей копии (b109). Все четыре объяснимы сами по себе и ни один
+        // НЕ доказывает, что состояния не доходят: у замкнутого меша отсев задних
+        // граней ничего не меняет, альфа-тест молчит, если нет текселей с альфой
+        // <= 2, а DefinedState — если состояния уже такие.
+        //
+        // Зато есть прямой факт из прежнего замера [GLSTATE]: TEXTUREFILTER
+        // читался обратно как 1, то есть NEAREST, хотя DefinedState ставит
+        // LINEAR=2 (immedi.h: NEAREST=1, LINEAR=2). Если это подтвердится, то все
+        // текстуры педа берутся ТОЧЕЧНО, без билинейной фильтрации, и на мелком
+        // растре (пед ~124 точки по ширине растра 512) это даёт ровно рваные
+        // полосы чужого текселя. И объясняет всё: у предметов текстуры гладкие,
+        // точечная выборка на них незаметна; мировой пед крупнее — тоже; в
+        // эталоне фильтр работает, поэтому чисто.
+        // Адреса обеих функций: если Set и Get указывают на ОДНУ функцию, то все
+        // наши «установки» состояний были чтениями, и это объясняет разом и
+        // нулевые b86/b95/b108/b109, и то, что фильтр читается как NEAREST.
+        // СНЯТО (b129): здесь стояли `Log("[ST] ptrs ...")` и
+        // `LogStates("ped-before-draw")` — 16 обратных чтений состояний через
+        // RwRenderStateGet ПРЯМО ПЕРЕД RenderEntity, в открытой камере снимка.
+        // Это та же порода, что снятый в b125 readback кадра: диагностика,
+        // оставленная включённой и дёргающая драйвер посреди кадра. Сама проба
+        // (b110) ответ давно дала, и ответ записан выше.
+
+        // ЗАМЕР b116 — РАБОТАЕТ ЛИ ГЛУБИНА В НАШЕМ FBO ВООБЩЕ.
+        //
+        // Это последняя непроверенная вещь, и она объясняет разом все нули.
+        // Если запись глубины в FBO не происходит, буфер навсегда остаётся
+        // очищенным (1.0), тест GL_LESS пропускает КАЖДЫЙ фрагмент, и тогда
+        // исход решает порядок отрисовки: какой треугольник попал в буфер
+        // вершин позже, тот и виден. Для меша педа это ровно наша картина —
+        // целые треугольники рубашки сквозь жилет, джинсов сквозь ноги,
+        // прямые рёбра, острые вершины, и всё это масштабируется с моделью,
+        // потому что живёт в индексах меша, а не в пикселях экрана.
+        //
+        // Отсюда же и все прошлые нули: разрядность Z-буфера (b114) не может
+        // помочь буферу, в который не пишут; лампа (b115) тем более; отсев
+        // граней (b86), состояния текстур (b95) и альфа-тест (b108) — тоже.
+        // А в мире тот же пед чист ровно потому, что у основного кадра
+        // глубина настоящая.
+        //
+        // Проба решающая и простая: гасим тест И запись глубины. Если глубина
+        // не работала — кадр выйдет ПОПИКСЕЛЬНО ТАКИМ ЖЕ, менять нечего.
+        // Если работала — картинка изменится сильно и сразу, и тогда версия
+        // мертва, а причина в другом.
+        // РЕЗУЛЬТАТ b116: кадр на пере ПОПИКСЕЛЬНО тот же (изменения только в
+        // тонкой полосе рамки панели, y 9-10). Тест и запись глубины выключены
+        // — и на модели это не отразилось ничем. Значит через RwRenderStateSet
+        // эти состояния до отрисовки педа не доходят: в GLES2-бэкенде RenderWare
+        // ZTEST/ZWRITE — свойство материала атома, а не глобальное состояние
+        // (ровно та же природа, что у TEXTUREFILTER, см. ниже). Проба снята.
+        static const bool kPedNoDepthTest = false;
+
+        // Прямая проверка: ставим фильтр ПОВТОРНО, уже после DefinedState, и
+        // сразу читаем обратно. Приживётся -> увидим FILTER=2 (и это и есть
+        // починка); останется 1 -> состояние не ставится вообще, и тогда фильтр
+        // надо задавать на самой текстуре (RwTextureSetFilterMode), а не состоянием.
+        //
+        // РЕЗУЛЬТАТ b111: остался 1. Тогда это объяснили тем, что фильтр —
+        // свойство текстуры. ДИЗАССЕМБЛЕР (b127-b129) уточнил механизм:
+        // _rwOpenGLSetRenderState (0x776400), ветка состояния 9 идёт на 0x7767fc и
+        // работает НЕ с глобальным состоянием, а с ПРИВЯЗАННОЙ В ЭТОТ МОМЕНТ
+        // текстуре: берёт её из таблицы привязок, сравнивает кэш фильтра в её
+        // плагине [tex+16] с запрошенным и, если совпало, просто выходит. Отсюда
+        // и «читается 1» — читалась чужая привязанная текстура, а не наша.
+        // RwTextureSetFilterMode в движке нет вообще; штатный путь —
+        // SetFilterModeOnClumpsTextures(RpClump*, mode) @ 0x6003e8 (на все
+        // текстуры клумпа).
+        // СНЯТО (b129): сам вызов `RwRenderStateSet(TEXTUREFILTER, LINEAR)` и
+        // `LogStates("after-refilter")` отсюда убраны. Он бесполезен для нашей
+        // текстуры (она в тот момент не привязана) и при этом НЕ безвреден: по
+        // тому же дизассемблеру он пишет фильтр в привязанную ЧУЖУЮ игровую
+        // текстуру и кэширует это — то есть трогает чужое состояние на каждом
+        // снимке. Плюс 16 чтений состояний посреди кадра.
+
+        // ЗАМЕР b112: ПРОВЕРКА МИНИФИКАЦИИ БЕЗ РИСКА.
+        //
+        // Если текстуры педа берутся точечно (NEAREST), то рвёт именно мелкий
+        // масштаб: пед занимает ~124 точки из 512, то есть текстура одежды
+        // ужимается в несколько раз, и точечная выборка выдёргивает чужие
+        // тексели — ровно рваные полосы. Проверка: сузить окно камеры вдвое.
+        // Кадр тот же, камера та же, near/far те же, буфер глубины тот же —
+        // меняется РОВНО масштаб педа в растре (вдвое крупнее). Разрывы должны
+        // заметно уменьшиться. Не изменятся — версия с фильтром тоже мертва.
+        //
+        // Ставить окно ОБЯЗАТЕЛЬНО до RwCameraBeginUpdate: проекция строится
+        // именно там, из viewWindow. Окно возвращаем после отрисовки: камера
+        // общая с путями предметов и машин.
+        if (kPedZoomTest)
+        {
+            RwV2d viewZoom;
+            viewZoom.x = kPedViewWindow.x * 0.5f;
+            viewZoom.y = kPedViewWindow.y * 0.5f;
+            RwCameraSetViewWindow(m_camera, &viewZoom);
+            Log("[ZOOM] view %.3f,%.3f -> %.3f,%.3f", kPedViewWindow.x, kPedViewWindow.y, viewZoom.x, viewZoom.y);
+        }
+
+        CPlayerPed* wpDiag = pGame ? pGame->FindPlayerPed() : nullptr;
+        if (kDiagWorldPedInIcon && wpDiag && wpDiag->m_pPed && wpDiag->m_pPed->m_pRwClump)
+        {
+            CMatrix savedMat = wpDiag->m_pPed->GetMatrix();
+            wpDiag->m_pPed->SetMatrix((CMatrix&)mat);
+            // Ровно та же тройка, что и в пути клона выше (SetPosn -> UpdateRW ->
+            // UpdateRwFrame). Без UpdateRwFrame фрейм остаётся в старой точке,
+            // UpdateRpHAnim запекает в кости СТАРЫЙ LTM, и пед уезжает за дальнюю
+            // плоскость — так и вышел пустой кадр в b98.
+            wpDiag->m_pPed->UpdateRW();
+            wpDiag->m_pPed->UpdateRwFrame();
+            wpDiag->m_pPed->UpdateRpHAnim();
+            {
+                RwMatrix wm = wpDiag->m_pPed->GetMatrix().ToRwMatrix();
+                Log("[WORLDSIDE] before draw pos=(%.2f, %.2f, %.2f)", wm.pos.x, wm.pos.y, wm.pos.z);
+            }
+            RenderEntity(wpDiag->m_pPed);
+            {
+                RwMatrix wm = wpDiag->m_pPed->GetMatrix().ToRwMatrix();
+                Log("[WORLDSIDE] after  draw pos=(%.2f, %.2f, %.2f)", wm.pos.x, wm.pos.y, wm.pos.z);
+            }
+            wpDiag->m_pPed->SetMatrix(savedMat);
+            wpDiag->m_pPed->UpdateRW();
+            wpDiag->m_pPed->UpdateRwFrame();
+            wpDiag->m_pPed->UpdateRpHAnim();
+        }
+        else
+        {
+            // ЗАМЕР b130 — КЛУМП-АЛЬФА КЛОНА. Первый дефект, найденный в коде
+            // САМОГО ПЕДА, а не в общем пути снимка.
+            //
+            // Движковый CVisibilityPlugins::RenderPedCB (0x605440) — это колбэк
+            // отрисовки атомика, и он ЕСТЬ ТОЛЬКО У ПЕДА: у предмета и машины
+            // колбэк другой. Дизасм, первые инструкции:
+            //   x21 = [atomic+88]                     ; клумп
+            //   dist2 = |RwFrameGetLTM([clump+8])->pos - *ms_pCameraPosn|^2
+            //   if (dist2 >= ms_pedLodDist) return atomic;   ; НЕ РИСУЯ
+            //   w8 = CVisibilityPlugins::GetClumpAlpha(clump) ; = *(u32*)(clump+ofs+8)
+            //   if (w8 == 255) { AtomicDefaultRenderCallBack(atomic); return; }
+            //   ... иначе: geom->flags |= 0x40 (rpGEOMETRYMODULATEMATERIALCOLOR),
+            //       зажать альфу КАЖДОГО материала геометрии до w8, нарисовать,
+            //       восстановить альфы и флаги.
+            //
+            // Почему это важно именно нам. Геометрия и материалы клона — ОБЩИЕ с
+            // живым педом в мире (замер PEDGEO: один указатель геометрии, одна
+            // текстура BMOTR1, один цвет материала). Живой пед получает 255
+            // каждый кадр из обработки списка альфы; свежий клон в этот список не
+            // попадает вообще, и его поле остаётся таким, каким его оставил
+            // конструктор клумпа. Если там не 255 — кадр снимка идёт по ветке
+            // RenderAlphaAtomic: другой путь драйвера, флаг 0x40 на общей
+            // геометрии и альфа 0..254 на общих материалах. Это ровно та порода
+            // отличий, которая на простой модели предмета не видна, а на
+            // многослойном скин-меше педа вылезает разрывами.
+            //
+            // Замер печатает число; правка выключает ветку. Если поле уже 255 —
+            // правка no-op, и в логе будет видно, что линия мертва.
+            {
+                RpClump* pClumpAlpha = pPed->m_pPed->m_pRwClump;
+                if (pClumpAlpha)
+                {
+                    const int32 nAlpha = CVisibilityPlugins::GetClumpAlpha(pClumpAlpha);
+                    const float fLod = *(float*)(g_libGTASA + 0xcce6e8);
+                    const RwV3d* pCamPosn = *(RwV3d**)(g_libGTASA + 0xcce388);
+                    const float fDx = pCamPosn ? (mat.pos.x - pCamPosn->x) : 0.0f;
+                    const float fDy = pCamPosn ? (mat.pos.y - pCamPosn->y) : 0.0f;
+                    const float fDz = pCamPosn ? (mat.pos.z - pCamPosn->z) : 0.0f;
+                    Log("[PEDALPHA] clumpAlpha=%d (255=штатный путь) lodDist=%.1f "
+                        "camPosn=%s clonePos=(%.1f,%.1f,%.1f) dist2=%.1f culled=%s",
+                        nAlpha, fLod, pCamPosn ? "yes" : "NULL",
+                        mat.pos.x, mat.pos.y, mat.pos.z,
+                        fDx * fDx + fDy * fDy + fDz * fDz,
+                        (fDx * fDx + fDy * fDy + fDz * fDz) >= fLod * fLod ? "YES" : "no");
+
+                    if (nAlpha != 255)
+                    {
+                        CVisibilityPlugins::SetClumpAlpha(pClumpAlpha, 255);
+                        Log("[PEDALPHA] ПРАВКА: alpha %d -> %d",
+                            nAlpha, CVisibilityPlugins::GetClumpAlpha(pClumpAlpha));
+                    }
+                }
+            }
+            // ЗАМЕР b132 — печатается один раз за запуск: модель, дистанция и
+            // поворот от иконки к иконке не меняются, а лог от повторных снимков
+            // только пухнет. Смысл чисел — в PEDDEPTH выше.
+            {
+                static bool bPedDepthDumped = false;
+                if (!bPedDepthDumped && pPed->m_pPed->m_pRwClump)
+                {
+                    bPedDepthDumped = true;
+                    RwMatrix* pCamLTM = RwFrameGetLTM(m_frame);
+                    if (pCamLTM)
+                    {
+                        SPedDepthAccum acc;
+                        acc.fMin = 1.0e30f;
+                        acc.fMax = -1.0e30f;
+                        acc.nAtomics = 0;
+                        acc.pCamLTM = pCamLTM;
+                        RpClumpForAllAtomics(pPed->m_pPed->m_pRwClump, PedDepthAtomicCB, &acc);
+
+                        const float fAbsY = posY < 0.0f ? -posY : posY;
+                        Log("[PEDDEPTH] model=%d zoom=%.2f posY=%.2f near=%.3f far=300.0 "
+                            "atomics=%d sphereZ=[%.3f .. %.3f] span=%.3f",
+                            iModel, fZoom, posY, fAbsY * 0.3f,
+                            acc.nAtomics, acc.fMin, acc.fMax, acc.fMax - acc.fMin);
+                    }
+                }
+                // ЗАМЕР b136 — материалы и кости того же клона, один раз за
+                // запуск (рядом с PEDDEPTH, тот же клон, тот же кадр).
+                {
+                    int nMats = 0;
+                    RpClumpForAllAtomics(pPed->m_pPed->m_pRwClump, PedMaterialCB, &nMats);
+                    Log("[PEDMAT] атомиков пройдено: %d", nMats);
+                }
+            }
+            // ЗАМЕР b135 — ЧТО РЕАЛЬНО СТОИТ ПЕРЕД ОТРИСОВКОЙ.
+            //
+            // Вопрос, на который за всю историю не ответили ни разу: доходят ли
+            // RwRenderStateSet из нашего кода до момента отрисовки. Пять замеров
+            // (b86/b95/b108/b116/b117) вернулись с «ноль изменений», и это можно
+            // толковать двояко: либо состояния не приживаются, либо приживаются,
+            // но ни на что не влияют. Пока это не различат, любая правка состояний
+            // — гадание.
+            //
+            // Читаем обратно ПРЯМО ПЕРЕД RenderEntity, в открытой камере снимка.
+            // Единицы: SHADE 0=NASHADEMODE 1=FLAT 2=GOURAUD (immedi.h:212),
+            // CULL 0=NACULL 1=NONE 2=BACK (immedi.h:442), ZTEST/ZWRITE 0/1.
+            // Если SHADE здесь 0 — наш NASHADEMODE доехал, и освещение не причина.
+            // Если 2 — состояние перебито, и вся линия состояний закрыта разом.
+            LogStates("b135-before-render");
+
+            RenderEntity(pPed->m_pPed);
+        }
+
+        // Возврат окна камеры — строго сразу после отрисовки, до EndUpdate и до
+        // выхода из функции. Камера m_camera общая: ею же снимаются предметы
+        // (CreateObjectSnapShot) и машины (CreateVehicleSnapShot), и если оставить
+        // окно суженным, следующие иконки уедут в двукратный зум. Проекция
+        // строится в RwCameraBeginUpdate из viewWindow, поэтому после отрисовки
+        // окно уже ни на что не влияет — восстанавливаем безопасно.
+        if (kPedZoomTest) RwCameraSetViewWindow(m_camera, &kPedViewWindow);
+
+        // СНЯТО 12.09.2026 (b91): замер b88 (живой пед рядом с клоном) отработал
+        // и дал ответ — вывод записан в комментарии у RpClumpRender выше.
+        // Второй фигуры в иконке больше нет.
+    }
+
+    // ЗАМЕР b106 (см. DumpFrameGL выше). Строго ДО EndUpdate — иначе FBO камеры
+    // уже отвязан и мы прочитаем экран вместо снимка.
+    //
+    // РЕЗУЛЬТАТ b106: glGetIntegerv на этом участке отдаёт viewport 0x0 и
+    // GL_FRAMEBUFFER_BINDING = -1, то есть состояние GL отсюда не читается —
+    // чтение кадра этим способом не получилось ни через RwRasterLock (b105, пустая
+    // CPU-тень), ни через glReadPixels (b106). Оба захода закрыты, файл не пишем:
+    // выключено, чтобы не оставлять в сборке запись мегабайта на каждый снимок.
+    // ВКЛЮЧЕНО В b118 — вместе с опросом [FBO] выше. Дамп сам по себе даёт нули
+    // (b106), но его лог печатает viewport и bind ПОСЛЕ отрисовки; в паре с
+    // опросом ДО отрисовки это покажет, отвязывает ли движок таргет вообще.
+    // СНЯТО В b125. Здесь стоял kDumpPedRaster = true, то есть ПОЛНОЕ чтение
+    // кадра (emu_glReadPixels всего экрана) внутрь ОТКРЫТОЙ камеры снимка, между
+    // RenderEntity и RwCameraEndUpdate. Это диагностика, оставленная включённой:
+    // readback посреди кадра сбрасывает и переустанавливает состояние GL, а
+    // снимок педа — единственное место, где он выполнялся. В эталоне его нет.
+    static const bool kDumpPedRaster = false;
+    if (kDumpPedRaster) DumpFrameGL(kPedRasterDumpPath);
+
+    RwCameraEndUpdate(m_camera);
+
+    // Лампа снимка снимается здесь — ровно как в эталоне: у blackrussia это
+    // RpWorldRemoveLight сразу после RwCameraEndUpdate (snapshothelper.cpp:135),
+    // у декомпилированного клиента — в CRenderTarget::End. Порядок обязателен:
+    // лампа живёт в мире только на время кадра снимка, иначе она досталась бы
+    // следующему снимку и мировой отрисовке.
+    // Снимаем ровно тем же условием, каким добавляли: RpWorldRemoveLight ищет
+    // лампу в списке мира, и вызов её для никогда не добавленной лампы — это
+    // работа по чужому списку.
+    if (kPedSnapshotLamp) { if (RpWorld* pWorld = GetEngineWorld()) RpWorldRemoveLight(pWorld, m_light); }
+    pPed->m_pPed->Remove();
+    delete pPed;
+    CStreaming::RemoveModelIfNoRefs(iModel);
+
+    return bufferTexture;
+}
+
+RwTexture* CSnapShotHelper::CreateVehicleSnapShot(int iModel, uint32_t dwColor, CVector* vecRot, float fZoom, uint32_t dwColor1, uint32_t dwColor2)
+{
+    if (iModel <= 0 || iModel > 20000) return nullptr;
+
+    RwRaster* raster = RwRasterCreate(512, 512, 32, rwRASTERFORMAT8888 | rwRASTERTYPECAMERATEXTURE);
+    if (!raster) return nullptr;
+
+    // RwTextureCreate
+    RwTexture* bufferTexture = RwTextureCreate(raster);
+    if (!bufferTexture) {
+        RwRasterDestroy(raster);
+        return nullptr;
+    }
+
+    if (iModel == 570) {
+        iModel = 538;
+    }
+    else if (iModel == 569) {
+        iModel = 537;
+    }
+
+    // Validate model exists
+    if (!CModelInfo::GetModelInfo(iModel)) {
+        Log("Vehicle model %d not found", iModel);
+        RwTextureDestroy(bufferTexture);
+        return nullptr;
+    }
+
+    CStreaming::TryLoadModel(iModel);
+
+    int timeout = 50;
+    while (!CStreaming::IsModelLoaded(iModel) && timeout > 0) {
+        CStreaming::LoadAllRequestedModels(false);
+        usleep(10000);
+        timeout--;
+    }
+
+    if (!CStreaming::IsModelLoaded(iModel)) {
+        Log("Vehicle model %d failed to load", iModel);
+        RwTextureDestroy(bufferTexture);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    CVehicle* pVehicle = new CVehicle(iModel, 0.0f, 0.0f, 50.0f, 0.0f, false, false);
+    if (!pVehicle || !pVehicle->m_pVehicle) {
+        Log("Failed to create vehicle");
+        RwTextureDestroy(bufferTexture);
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    pVehicle->m_pVehicle->SetCollisionChecking(false);
+
+    CColModel* pColModel = CModelInfo::GetModelInfo(iModel)->m_pColModel;
+    float radius = 1.0f;
+    if (pColModel) {
+        radius = pColModel->GetBoundRadius();
+    }
+    if (radius <= 0.1f) radius = 1.0f;
+
+    // 0.3.7: дистанция напрямую, без клэмпов снизу.
+    // Камера с viewWindow 0.5 даёт кадр высотой |posY| юнитов, формула
+    // 1.0 + 2*radius держит машину в ~60-80% кадра.
+    float posY = (-1.0f - (radius + radius)) * fZoom;
+
+    if (pVehicle->GetVehicleSubtype() == VEHICLE_SUBTYPE_BOAT) {
+        posY = -5.5f - radius * 2.5f;
+    }
+    pVehicle->m_pVehicle->SetPosn(0.0f, posY, 50.0f);
+
+    if (dwColor1 != 0xFFFFFFFF && dwColor2 != 0xFFFFFFFF) {
+        pVehicle->SetColor(dwColor1, dwColor2);
+    }
+
+    RwMatrix mat = pVehicle->m_pVehicle->GetMatrix().ToRwMatrix();
+
+    CVector axis { 1.0f, 0.0f, 0.0f };
+    if (vecRot->x != 0.0f && vecRot->x >= -360.0f && vecRot->x <= 360.0f)
+    {
+        RwMatrixRotate(&mat, &axis, vecRot->x);
+    }
+    axis.Set( 0.0f, 1.0f, 0.0f );
+    if (vecRot->y != 0.0f && vecRot->y >= -360.0f && vecRot->y <= 360.0f)
+    {
+        RwMatrixRotate(&mat, &axis, vecRot->y);
+    }
+    axis.Set( 0.0f, 0.0f, 1.0f );
+    if (vecRot->z != 0.0f && vecRot->z >= -360.0f && vecRot->z <= 360.0f)
+    {
+        RwMatrixRotate(&mat, &axis, vecRot->z);
+    }
+
+    pVehicle->m_pVehicle->SetMatrix((CMatrix&)mat);
+    pVehicle->m_pVehicle->UpdateRW();
+
+    m_camera->frameBuffer = raster;
+    CVisibilityPlugins::SetRenderWareCamera(m_camera);
+
+    // Порядок байт цвета — как в CreateObjectSnapShot: младший байт = red,
+    // старший = alpha (проверено по эталону screen11.png).
+    RwRGBA clearColor;
+    clearColor.red = dwColor & 0xFF;
+    clearColor.green = (dwColor >> 8) & 0xFF;
+    clearColor.blue = (dwColor >> 16) & 0xFF;
+    clearColor.alpha = (dwColor >> 24) & 0xFF;
+
+    RwCameraClear(m_camera, &clearColor, rwCAMERACLEARZ | rwCAMERACLEARIMAGE);
+
+    // Окно камеры не трогаем: бокс ТД задаёт сервер, и растяжение квадратного
+    // растра по его сторонам — это и есть поведение 0.3.7 и эталона. А вот
+    // near-плоскость обязана соответствовать дистанции, иначе буфер глубины
+    // теряет точность и слои модели «рвутся» (см. SetNearForDistance).
+    SetNearForDistance(m_camera, posY < 0.0f ? -posY : posY);
+
+    if (!RwCameraBeginUpdate(m_camera)) {
+        Log("Failed to begin camera update for vehicle");
+        RwTextureDestroy(bufferTexture);
+        delete pVehicle;
+        CStreaming::RemoveModelIfNoRefs(iModel);
+        return nullptr;
+    }
+
+    // Лампа снимка. Предметам и машинам она безвредна: их геометрия приходит с
+    // prelit-буфером и свет не учитывает. Геометрия педа prelit не имеет, и там
+    // эту лампу подавать нельзя — разбор в b91 у RpClumpRender в CreatePedSnapShot.
+    RpWorld* pWorld = GetEngineWorld();
+    if (pWorld) RpWorldAddLight(pWorld, m_light);
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATESHADEMODE, (void*)rwSHADEMODEGOURAUD);
+    RwRenderStateSet(rwRENDERSTATEFOGENABLE, (void*)FALSE);
+
+    DefinedState();
+    pVehicle->m_pVehicle->Add();
+    RenderEntity(pVehicle->m_pVehicle);
+    RwCameraEndUpdate(m_camera);
+    if (RpWorld* pWorld = GetEngineWorld()) RpWorldRemoveLight(pWorld, m_light);
+    pVehicle->m_pVehicle->Remove();
+    delete pVehicle;
+    CStreaming::RemoveModelIfNoRefs(iModel);
+
+    return bufferTexture;
+}
